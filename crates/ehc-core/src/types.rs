@@ -138,6 +138,13 @@ impl ClockInfo {
         DateTime::from_timestamp(self.unix_secs, 0).map(|utc| utc.with_timezone(&offset))
     }
 
+    pub fn advance_secs(&self, secs: i64) -> Self {
+        Self {
+            unix_secs: self.unix_secs.saturating_add(secs),
+            utc_offset_secs: self.utc_offset_secs,
+        }
+    }
+
     pub fn format_hhmm_offset(&self) -> String {
         if let Some(dt) = self.to_fixed_offset() {
             dt.format("%H:%M %:z").to_string()
@@ -162,10 +169,42 @@ pub struct IssueSummaryItem {
     pub dst: String,
 }
 
+/// Role of the current eh.Copy process for TUI/telemetry badges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NodeRole {
+    #[default]
+    Standalone,
+    Client,
+    Server,
+}
+
+impl NodeRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            NodeRole::Standalone => "LOCAL",
+            NodeRole::Client => "CLIENT",
+            NodeRole::Server => "SERVER",
+        }
+    }
+}
+
+/// An in-flight file or micro-batch transfer displayed in the TUI Active Transfers pane.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ActiveTransfer {
+    pub path: String,
+    pub lane: String,
+    pub codec: String,
+    pub completed_bytes: u64,
+    pub total_bytes: u64,
+    pub wire_bytes: u64,
+}
+
 /// Immutable telemetry snapshot pushed at 4 Hz to TUI, IPC clients, `--json`, and peer control stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
     pub mode: OperatingMode,
+    #[serde(default)]
+    pub role: NodeRole,
     pub source_clock: ClockInfo,
     pub target_clock: ClockInfo,
     pub active_schedule: String,
@@ -181,6 +220,14 @@ pub struct TelemetrySnapshot {
     pub files_per_sec: f64,
     pub raw_bytes_processed: u64,
     pub wire_bytes_processed: u64,
+    #[serde(default)]
+    pub raw_frames: u64,
+    #[serde(default)]
+    pub compressed_frames: u64,
+    #[serde(default)]
+    pub active_connections: u64,
+    #[serde(default)]
+    pub active_transfers: Vec<ActiveTransfer>,
     pub active_limits: ResourceLimits,
     pub ram_used_bytes: u64,
     pub cpu_percent: u8,
@@ -201,6 +248,7 @@ impl Default for TelemetrySnapshot {
         let now = ClockInfo::now_local();
         Self {
             mode: OperatingMode::Standalone,
+            role: NodeRole::Standalone,
             source_clock: now,
             target_clock: now,
             active_schedule: "default".to_string(),
@@ -216,6 +264,10 @@ impl Default for TelemetrySnapshot {
             files_per_sec: 0.0,
             raw_bytes_processed: 0,
             wire_bytes_processed: 0,
+            raw_frames: 0,
+            compressed_frames: 0,
+            active_connections: 0,
+            active_transfers: Vec::new(),
             active_limits: ResourceLimits::default(),
             ram_used_bytes: 0,
             cpu_percent: 0,

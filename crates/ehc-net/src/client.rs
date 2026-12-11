@@ -3,8 +3,10 @@ use crate::tls::{compute_auth_tag, make_client_config, random_bytes};
 use crate::NetError;
 use ehc_codec::{blake3_hash, encode_small_batch, AdaptiveFileCodec};
 use ehc_core::types::{
-    ClockInfo, CodecId, ControlMessage, CopyOptions, RemoteTarget, ResourceLimits,
+    ActiveTransfer, ClockInfo, CodecId, ControlMessage, CopyOptions, IssueCounts, IssueSummaryItem,
+    NodeRole, OperatingMode, RemoteTarget, ResourceLimits, TelemetrySnapshot,
 };
+use ehc_core::manifest::{IssueRecord, IssueStatus};
 use ehc_core::wire::{
     ChunkHeader, DataMessage, FileOpenRequest, HandshakeRequest, HandshakeResponse,
     SmallBatchEntry, SmallBatchHeader,
@@ -14,13 +16,15 @@ use ehc_storage::checkpoint::CheckpointJournal;
 use ehc_storage::index::FileEntry;
 use ehc_storage::walker::scan_pair_streaming;
 use quinn::Endpoint;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::{mpsc, Mutex, Notify};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch, Mutex, Notify};
 
 #[derive(Debug, Clone, Default)]
 pub struct ClientTransferStats {
@@ -206,6 +210,20 @@ impl EhcopyClient {
         options: &CopyOptions,
         stop_flag: Arc<AtomicBool>,
     ) -> Result<ClientTransferStats, NetError> {
+        self.copy_path_with_telemetry(src, state_dir, options, stop_flag, None)
+            .await
+    }
+
+    /// Streaming client-server copy with live 4 Hz `TelemetrySnapshot` reporting for TUI, IPC,
+    /// `--json`, and plain-text progress logs.
+    pub async fn copy_path_with_telemetry(
+        &self,
+        src: &Path,
+        state_dir: &Path,
+        options: &CopyOptions,
+        stop_flag: Arc<AtomicBool>,
+        telemetry_tx: Option<watch::Sender<TelemetrySnapshot>>,
+    ) -> Result<ClientTransferStats, NetError> {
         let checkpoint = Arc::new(CheckpointJournal::open(state_dir, options.resume)?);
         let stats = Arc::new(Mutex::new(ClientTransferStats::default()));
 
@@ -217,9 +235,138 @@ impl EhcopyClient {
         let discovered_files = Arc::new(AtomicU64::new(0));
         let discovered_folders = Arc::new(AtomicU64::new(0));
         let discovered_bytes = Arc::new(AtomicU64::new(0));
+        let scanning = Arc::new(AtomicBool::new(true));
+        let completed_bytes = Arc::new(AtomicU64::new(0));
+        let completed_dirs_set: Arc<std::sync::Mutex<HashSet<PathBuf>>> =
+            Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let active_transfers: Arc<std::sync::Mutex<Vec<ActiveTransfer>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let in_flight_small = Arc::new(AtomicUsize::new(0));
+        let in_flight_large = Arc::new(AtomicUsize::new(0));
+        let lane_notify = Arc::new(Notify::new());
+        let first_err: Arc<std::sync::Mutex<Option<NetError>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let issues = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop_scan = Arc::clone(&stop_flag);
+        let start_time = Instant::now();
 
+        let telemetry_stop = Arc::new(AtomicBool::new(false));
+        let telemetry_handle = {
+            let tx_opt = telemetry_tx.clone();
+            let ctrl_send_tel = Arc::clone(&self.ctrl_send);
+            let gov = Arc::clone(&self.governor);
+            let st_arc = Arc::clone(&stats);
+            let df = Arc::clone(&discovered_files);
+            let dfold = Arc::clone(&discovered_folders);
+            let db = Arc::clone(&discovered_bytes);
+            let sc = Arc::clone(&scanning);
+            let cb = Arc::clone(&completed_bytes);
+            let cdirs = Arc::clone(&completed_dirs_set);
+            let act_tr = Arc::clone(&active_transfers);
+            let if_small = Arc::clone(&in_flight_small);
+            let if_large = Arc::clone(&in_flight_large);
+            let iss = Arc::clone(&issues);
+            let stop = Arc::clone(&telemetry_stop);
+            let srv_clock = self.server_clock;
+            tokio::spawn(async move {
+                let mut prev_bytes = 0u64;
+                let mut prev_ts = Instant::now();
+                let mut history = Vec::with_capacity(240);
+                while !stop.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let total_files = df.load(Ordering::Relaxed);
+                    let total_folders = dfold.load(Ordering::Relaxed);
+                    let total_bytes = db.load(Ordering::Relaxed);
+                    let is_scanning = sc.load(Ordering::Relaxed);
+                    let now_bytes = cb.load(Ordering::Relaxed);
+                    let st = st_arc.lock().await.clone();
+                    let now_files = st.files_transferred
+                        + st.files_skipped_unchanged
+                        + st.files_skipped_resumed;
+                    let now_folders = (cdirs.lock().unwrap().len() as u64).min(total_folders);
+
+                    let dt = prev_ts.elapsed().as_secs_f64().max(0.001);
+                    let delta = now_bytes.saturating_sub(prev_bytes);
+                    let speed_bps = (delta as f64 / dt) as u64;
+                    prev_bytes = now_bytes;
+                    prev_ts = Instant::now();
+
+                    let bar_mbps = if speed_bps > 0 {
+                        ((speed_bps as f64 / (1024.0 * 1024.0)).ceil() as u64).max(1)
+                    } else {
+                        0
+                    };
+                    if bar_mbps > 0 || !history.is_empty() {
+                        history.push(bar_mbps);
+                        if history.len() > 240 {
+                            history.remove(0);
+                        }
+                    }
+
+                    let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
+                    let files_per_sec = now_files as f64 / elapsed;
+                    let eta_secs = if !is_scanning && speed_bps > 0 && total_bytes > now_bytes {
+                        Some((total_bytes - now_bytes) / speed_bps)
+                    } else {
+                        None
+                    };
+
+                    let (counts, recent) = summarize_issues(&iss.lock().unwrap());
+                    let active_list = act_tr.lock().unwrap().clone();
+                    let snap = TelemetrySnapshot {
+                        mode: OperatingMode::ClientServer,
+                        role: NodeRole::Client,
+                        source_clock: ClockInfo::now_local(),
+                        target_clock: srv_clock.advance_secs(elapsed as i64),
+                        active_schedule: "default".to_string(),
+                        total_bytes,
+                        completed_bytes: now_bytes,
+                        total_files,
+                        completed_files: now_files,
+                        total_folders,
+                        completed_folders: now_folders,
+                        skipped_unchanged_files: st.files_skipped_unchanged
+                            + st.files_skipped_resumed,
+                        current_speed_bps: speed_bps,
+                        speed_history_mbps: history.clone(),
+                        files_per_sec,
+                        raw_bytes_processed: st.raw_bytes,
+                        wire_bytes_processed: st.wire_bytes,
+                        raw_frames: st.raw_frames,
+                        compressed_frames: st.compressed_frames,
+                        active_connections: 1,
+                        active_transfers: active_list,
+                        active_limits: gov.active_limits(),
+                        ram_used_bytes: gov.slab_pool.in_use_bytes(),
+                        cpu_percent: gov.cpu.max_cpu_percent(),
+                        small_lane_workers: if_small.load(Ordering::Relaxed) as u32,
+                        large_lane_workers: if_large.load(Ordering::Relaxed) as u32,
+                        pair_current: 1,
+                        pair_total: 1,
+                        scanning: is_scanning,
+                        paused: gov.is_paused(),
+                        finished: false,
+                        eta_secs,
+                        issue_counts: counts,
+                        recent_issues: recent,
+                    };
+                    if let Some(ref tx) = tx_opt {
+                        let _ = tx.send(snap.clone());
+                    }
+                    // Sync live totals/scanning/active files to the remote server for its TUI
+                    if let Ok(mut s) = ctrl_send_tel.try_lock() {
+                        let _ = write_frame(&mut s, &ControlMessage::Telemetry(Box::new(snap)))
+                            .await;
+                    }
+                }
+            })
+        };
+
+        let df_scan = Arc::clone(&discovered_files);
+        let dfold_scan = Arc::clone(&discovered_folders);
+        let db_scan = Arc::clone(&discovered_bytes);
+        let sc_scan = Arc::clone(&scanning);
+        let iss_scan = Arc::clone(&issues);
         let scanner = tokio::task::spawn_blocking(move || {
             scan_pair_streaming(
                 0,
@@ -227,12 +374,13 @@ impl EhcopyClient {
                 Path::new(""),
                 &opts_scan,
                 &tx,
-                &discovered_files,
-                &discovered_folders,
-                &discovered_bytes,
-                &issues,
+                &df_scan,
+                &dfold_scan,
+                &db_scan,
+                &iss_scan,
                 &stop_scan,
             );
+            sc_scan.store(false, Ordering::SeqCst);
         });
 
         const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
@@ -246,15 +394,15 @@ impl EhcopyClient {
         let mut incomp_raw: Vec<u8> = Vec::new();
         let mut incomp_ckpt: Vec<(String, String, u64, i64)> = Vec::new();
 
-        let mut small_stream: Option<(quinn::SendStream, quinn::RecvStream)> = None;
         let next_file_id = AtomicU64::new(1);
+        let mut worker_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
         while let Some(entry) = rx.recv().await {
-            if stop_flag.load(Ordering::Relaxed) {
+            if stop_flag.load(Ordering::Relaxed) || first_err.lock().unwrap().is_some() {
                 break;
             }
             self.governor.wait_if_paused().await;
-            if stop_flag.load(Ordering::Relaxed) {
+            if stop_flag.load(Ordering::Relaxed) || first_err.lock().unwrap().is_some() {
                 break;
             }
 
@@ -265,9 +413,16 @@ impl EhcopyClient {
             if options.resume
                 && checkpoint.is_completed(&src_key, &dst_key, entry.size, entry.mtime_secs)
             {
+                completed_bytes.fetch_add(entry.size, Ordering::Relaxed);
                 let mut st = stats.lock().await;
                 st.files_skipped_resumed += 1;
                 continue;
+            }
+
+            if let Some(parent) = Path::new(&entry.rel_path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    completed_dirs_set.lock().unwrap().insert(parent.to_path_buf());
+                }
             }
 
             if entry.size < options.small_file_threshold {
@@ -292,14 +447,56 @@ impl EhcopyClient {
                     && (b_raw.len() + data.len() > MAX_BATCH_BYTES
                         || b_meta.len() >= MAX_BATCH_FILES)
                 {
-                    if small_stream.is_none() {
-                        small_stream = Some(self.conn.open_bi().await?);
-                    }
-                    let (ref mut send, ref mut recv) = small_stream.as_mut().unwrap();
-                    self.flush_small_batch(send, recv, b_meta, b_raw, compressible, &stats)
-                        .await?;
-                    let flushed = std::mem::take(b_ckpt);
-                    let _ = checkpoint.mark_completed_batch(&flushed);
+                    wait_for_lane_slot(
+                        &in_flight_small,
+                        &in_flight_large,
+                        &lane_notify,
+                        &self.governor,
+                        4,
+                    )
+                    .await;
+                    in_flight_small.fetch_add(1, Ordering::Relaxed);
+
+                    let entries = std::mem::take(b_meta);
+                    let raw = std::mem::take(b_raw);
+                    let ckpt_items = std::mem::take(b_ckpt);
+                    let conn = self.conn.clone();
+                    let gov = Arc::clone(&self.governor);
+                    let credits = Arc::clone(&self.credits);
+                    let st_arc = Arc::clone(&stats);
+                    let cb = Arc::clone(&completed_bytes);
+                    let act = Arc::clone(&active_transfers);
+                    let ckpt = Arc::clone(&checkpoint);
+                    let if_s = Arc::clone(&in_flight_small);
+                    let notify = Arc::clone(&lane_notify);
+                    let err_slot = Arc::clone(&first_err);
+                    worker_handles.push(tokio::spawn(async move {
+                        let res = flush_small_batch_task(
+                            conn,
+                            gov,
+                            credits,
+                            entries,
+                            raw,
+                            compressible,
+                            st_arc,
+                            cb,
+                            act,
+                        )
+                        .await;
+                        match res {
+                            Ok(()) => {
+                                let _ = ckpt.mark_completed_batch(&ckpt_items);
+                            }
+                            Err(e) => {
+                                let mut g = err_slot.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                            }
+                        }
+                        if_s.fetch_sub(1, Ordering::Relaxed);
+                        notify.notify_waiters();
+                    }));
                 }
 
                 b_raw.extend_from_slice(&data);
@@ -312,76 +509,276 @@ impl EhcopyClient {
                 });
                 b_ckpt.push((src_key, dst_key, entry.size, entry.mtime_secs));
             } else {
-                // Large-File Lane: stream immediately
+                // Large-File Lane: acquire dynamic lane slot and stream concurrently over QUIC
+                wait_for_lane_slot(
+                    &in_flight_small,
+                    &in_flight_large,
+                    &lane_notify,
+                    &self.governor,
+                    4,
+                )
+                .await;
+                in_flight_large.fetch_add(1, Ordering::Relaxed);
+
                 let file_id = next_file_id.fetch_add(1, Ordering::Relaxed);
-                let completed = self
-                    .send_large_file(file_id, &entry, options, &stats, &stop_flag)
-                    .await?;
-                if completed {
-                    let _ =
-                        checkpoint.mark_completed(&src_key, &dst_key, entry.size, entry.mtime_secs);
-                }
+                let conn = self.conn.clone();
+                let gov = Arc::clone(&self.governor);
+                let credits = Arc::clone(&self.credits);
+                let opts_w = options.clone();
+                let st_arc = Arc::clone(&stats);
+                let cb = Arc::clone(&completed_bytes);
+                let act = Arc::clone(&active_transfers);
+                let ckpt = Arc::clone(&checkpoint);
+                let stop_w = Arc::clone(&stop_flag);
+                let if_l = Arc::clone(&in_flight_large);
+                let notify = Arc::clone(&lane_notify);
+                let err_slot = Arc::clone(&first_err);
+                worker_handles.push(tokio::spawn(async move {
+                    let res = send_large_file_task(
+                        conn,
+                        gov,
+                        credits,
+                        file_id,
+                        &entry,
+                        &opts_w,
+                        &st_arc,
+                        &cb,
+                        &act,
+                        &stop_w,
+                    )
+                    .await;
+                    match res {
+                        Ok(true) => {
+                            let _ = ckpt.mark_completed(
+                                &src_key,
+                                &dst_key,
+                                entry.size,
+                                entry.mtime_secs,
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            let mut g = err_slot.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                    }
+                    if_l.fetch_sub(1, Ordering::Relaxed);
+                    notify.notify_waiters();
+                }));
+            }
+
+            if worker_handles.len() >= 64 {
+                worker_handles.retain(|h| !h.is_finished());
             }
         }
 
-        // Flush any remaining buffered small-file micro-batches
-        if !comp_meta.is_empty() {
-            if small_stream.is_none() {
-                small_stream = Some(self.conn.open_bi().await?);
+        // Flush any remaining buffered small-file micro-batches concurrently
+        for (b_meta, b_raw, b_ckpt, compressible) in [
+            (&mut comp_meta, &mut comp_raw, &mut comp_ckpt, true),
+            (&mut incomp_meta, &mut incomp_raw, &mut incomp_ckpt, false),
+        ] {
+            if !b_meta.is_empty() && first_err.lock().unwrap().is_none() {
+                wait_for_lane_slot(
+                    &in_flight_small,
+                    &in_flight_large,
+                    &lane_notify,
+                    &self.governor,
+                    4,
+                )
+                .await;
+                in_flight_small.fetch_add(1, Ordering::Relaxed);
+
+                let entries = std::mem::take(b_meta);
+                let raw = std::mem::take(b_raw);
+                let ckpt_items = std::mem::take(b_ckpt);
+                let conn = self.conn.clone();
+                let gov = Arc::clone(&self.governor);
+                let credits = Arc::clone(&self.credits);
+                let st_arc = Arc::clone(&stats);
+                let cb = Arc::clone(&completed_bytes);
+                let act = Arc::clone(&active_transfers);
+                let ckpt = Arc::clone(&checkpoint);
+                let if_s = Arc::clone(&in_flight_small);
+                let notify = Arc::clone(&lane_notify);
+                let err_slot = Arc::clone(&first_err);
+                worker_handles.push(tokio::spawn(async move {
+                    let res = flush_small_batch_task(
+                        conn,
+                        gov,
+                        credits,
+                        entries,
+                        raw,
+                        compressible,
+                        st_arc,
+                        cb,
+                        act,
+                    )
+                    .await;
+                    match res {
+                        Ok(()) => {
+                            let _ = ckpt.mark_completed_batch(&ckpt_items);
+                        }
+                        Err(e) => {
+                            let mut g = err_slot.lock().unwrap();
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                        }
+                    }
+                    if_s.fetch_sub(1, Ordering::Relaxed);
+                    notify.notify_waiters();
+                }));
             }
-            let (ref mut send, ref mut recv) = small_stream.as_mut().unwrap();
-            self.flush_small_batch(send, recv, &mut comp_meta, &mut comp_raw, true, &stats)
-                .await?;
-            let _ = checkpoint.mark_completed_batch(&comp_ckpt);
-        }
-        if !incomp_meta.is_empty() {
-            if small_stream.is_none() {
-                small_stream = Some(self.conn.open_bi().await?);
-            }
-            let (ref mut send, ref mut recv) = small_stream.as_mut().unwrap();
-            self.flush_small_batch(send, recv, &mut incomp_meta, &mut incomp_raw, false, &stats)
-                .await?;
-            let _ = checkpoint.mark_completed_batch(&incomp_ckpt);
-        }
-        if let Some((mut send, mut recv)) = small_stream {
-            write_frame(&mut send, &DataMessage::BatchDone).await?;
-            let _ = read_frame::<DataMessage>(&mut recv).await?;
         }
 
         drop(rx);
+        for h in worker_handles {
+            let _ = h.await;
+        }
         let _ = scanner.await;
+
+        telemetry_stop.store(true, Ordering::Relaxed);
+        let _ = telemetry_handle.await;
+
+        if let Some(err) = first_err.lock().unwrap().take() {
+            return Err(err);
+        }
 
         let mut final_stats = stats.lock().await.clone();
         final_stats.stopped = stop_flag.load(Ordering::Relaxed);
+
+        let total_files = discovered_files.load(Ordering::Relaxed);
+        let total_folders = discovered_folders.load(Ordering::Relaxed);
+        let total_bytes = discovered_bytes.load(Ordering::Relaxed);
+        let done_bytes = completed_bytes.load(Ordering::Relaxed);
+        let done_files = final_stats.files_transferred
+            + final_stats.files_skipped_unchanged
+            + final_stats.files_skipped_resumed;
+        let (counts, recent) = summarize_issues(&issues.lock().unwrap());
+        let final_snap = TelemetrySnapshot {
+            mode: OperatingMode::ClientServer,
+            role: NodeRole::Client,
+            source_clock: ClockInfo::now_local(),
+            target_clock: self
+                .server_clock
+                .advance_secs(start_time.elapsed().as_secs() as i64),
+            active_schedule: "default".to_string(),
+            total_bytes,
+            completed_bytes: done_bytes,
+            total_files,
+            completed_files: done_files,
+            total_folders,
+            completed_folders: if final_stats.stopped {
+                (completed_dirs_set.lock().unwrap().len() as u64).min(total_folders)
+            } else {
+                total_folders
+            },
+            skipped_unchanged_files: final_stats.files_skipped_unchanged
+                + final_stats.files_skipped_resumed,
+            current_speed_bps: 0,
+            speed_history_mbps: Vec::new(),
+            files_per_sec: 0.0,
+            raw_bytes_processed: final_stats.raw_bytes,
+            wire_bytes_processed: final_stats.wire_bytes,
+            raw_frames: final_stats.raw_frames,
+            compressed_frames: final_stats.compressed_frames,
+            active_connections: 1,
+            active_transfers: Vec::new(),
+            active_limits: self.governor.active_limits(),
+            ram_used_bytes: 0,
+            cpu_percent: self.governor.cpu.max_cpu_percent(),
+            small_lane_workers: 0,
+            large_lane_workers: 0,
+            pair_current: 1,
+            pair_total: 1,
+            scanning: false,
+            paused: false,
+            finished: true,
+            eta_secs: Some(0),
+            issue_counts: counts,
+            recent_issues: recent,
+        };
+        if let Some(tx) = &telemetry_tx {
+            let _ = tx.send(final_snap.clone());
+        }
+        {
+            let mut s = self.ctrl_send.lock().await;
+            let _ = write_frame(&mut s, &ControlMessage::Telemetry(Box::new(final_snap))).await;
+        }
+
         Ok(final_stats)
     }
 
-    async fn flush_small_batch(
-        &self,
-        send: &mut quinn::SendStream,
-        recv: &mut quinn::RecvStream,
-        batch_meta: &mut Vec<SmallBatchEntry>,
-        batch_raw: &mut Vec<u8>,
-        compressible: bool,
-        stats: &Arc<Mutex<ClientTransferStats>>,
-    ) -> Result<(), NetError> {
-        let entries = std::mem::take(batch_meta);
-        let raw = std::mem::take(batch_raw);
-        let raw_len = raw.len() as u32;
-        let file_count = entries.len() as u64;
+    pub fn close(&self) {
+        self.conn.close(0u32.into(), b"client done");
+    }
+}
 
-        let (codec, wire_payload) = self
-            .governor
-            .cpu
-            .spawn_async(move || encode_small_batch(&raw, compressible))
-            .await;
+async fn wait_for_lane_slot(
+    in_flight_small: &AtomicUsize,
+    in_flight_large: &AtomicUsize,
+    lane_notify: &Notify,
+    governor: &ResourceGovernor,
+    base_min: usize,
+) {
+    loop {
+        let total =
+            in_flight_small.load(Ordering::Relaxed) + in_flight_large.load(Ordering::Relaxed);
+        if total < governor.target_parallel_lanes(base_min) {
+            return;
+        }
+        let notified = lane_notify.notified();
+        let _ = tokio::time::timeout(Duration::from_millis(50), notified).await;
+    }
+}
 
-        let wire_len = wire_payload.len() as u32;
-        self.credits.acquire(wire_len as u64).await;
-        self.governor.bandwidth.acquire(wire_len as u64).await;
+#[allow(clippy::too_many_arguments)]
+async fn flush_small_batch_task(
+    conn: quinn::Connection,
+    governor: Arc<ResourceGovernor>,
+    credits: Arc<CreditLedger>,
+    entries: Vec<SmallBatchEntry>,
+    raw: Vec<u8>,
+    compressible: bool,
+    stats: Arc<Mutex<ClientTransferStats>>,
+    completed_bytes: Arc<AtomicU64>,
+    active_transfers: Arc<std::sync::Mutex<Vec<ActiveTransfer>>>,
+) -> Result<(), NetError> {
+    let raw_len = raw.len() as u32;
+    let file_count = entries.len() as u64;
+    let sample_name = entries
+        .first()
+        .map(|e| format!("{} (+{} files)", e.rel_path, file_count.saturating_sub(1)))
+        .unwrap_or_else(|| format!("batch ({} files)", file_count));
 
+    let (codec, wire_payload) = governor
+        .cpu
+        .spawn_async(move || encode_small_batch(&raw, compressible))
+        .await;
+
+    let wire_len = wire_payload.len() as u32;
+    let codec_name = codec_label(codec).to_string();
+    {
+        let mut list = active_transfers.lock().unwrap();
+        list.push(ActiveTransfer {
+            path: sample_name.clone(),
+            lane: "BATCH".to_string(),
+            codec: codec_name,
+            completed_bytes: raw_len as u64,
+            total_bytes: raw_len as u64,
+            wire_bytes: wire_len as u64,
+        });
+    }
+
+    let send_res: Result<(), NetError> = async {
+        credits.acquire(wire_len as u64).await;
+        governor.bandwidth.acquire(wire_len as u64).await;
+
+        let (mut send, mut recv) = conn.open_bi().await?;
         write_frame(
-            send,
+            &mut send,
             &DataMessage::SmallBatch {
                 header: SmallBatchHeader {
                     codec,
@@ -394,16 +791,17 @@ impl EhcopyClient {
         )
         .await?;
 
-        match read_frame::<DataMessage>(recv).await? {
+        match read_frame::<DataMessage>(&mut recv).await? {
             Some(DataMessage::Ack {
                 ok: true,
                 bytes_released,
                 chunks_released,
                 ..
             }) => {
-                self.credits
+                credits
                     .release(bytes_released.max(wire_len as u64), chunks_released.max(1))
                     .await;
+                completed_bytes.fetch_add(raw_len as u64, Ordering::Relaxed);
                 let mut st = stats.lock().await;
                 st.files_transferred += file_count;
                 st.raw_bytes += raw_len as u64;
@@ -413,164 +811,243 @@ impl EhcopyClient {
                 } else {
                     st.compressed_frames += 1;
                 }
-                Ok(())
             }
-            Some(DataMessage::Ack { error, .. }) => Err(NetError::Protocol(
-                error.unwrap_or_else(|| "small batch rejected".to_string()),
-            )),
-            _ => Err(NetError::Protocol("missing small batch ack".to_string())),
+            Some(DataMessage::Ack { error, .. }) => {
+                return Err(NetError::Protocol(
+                    error.unwrap_or_else(|| "small batch rejected".to_string()),
+                ));
+            }
+            _ => return Err(NetError::Protocol("missing small batch ack".to_string())),
         }
+
+        write_frame(&mut send, &DataMessage::BatchDone).await?;
+        let _ = read_frame::<DataMessage>(&mut recv).await?;
+        Ok(())
+    }
+    .await;
+
+    active_transfers
+        .lock()
+        .unwrap()
+        .retain(|t| t.path != sample_name);
+
+    send_res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_large_file_task(
+    conn: quinn::Connection,
+    governor: Arc<ResourceGovernor>,
+    credits: Arc<CreditLedger>,
+    file_id: u64,
+    entry: &FileEntry,
+    options: &CopyOptions,
+    stats: &Arc<Mutex<ClientTransferStats>>,
+    completed_bytes: &AtomicU64,
+    active_transfers: &Arc<std::sync::Mutex<Vec<ActiveTransfer>>>,
+    stop_flag: &AtomicBool,
+) -> Result<bool, NetError> {
+    let (mut send, mut recv) = conn.open_bi().await?;
+
+    write_frame(
+        &mut send,
+        &DataMessage::FileOpen(FileOpenRequest {
+            file_id,
+            rel_path: entry.rel_path.clone(),
+            total_size: entry.size,
+            mtime_secs: entry.mtime_secs,
+            mode: entry.mode,
+            sync_check: options.sync,
+        }),
+    )
+    .await?;
+
+    match read_frame::<DataMessage>(&mut recv).await? {
+        Some(DataMessage::FileOpenAck(ack)) => {
+            if let Some(err) = ack.error {
+                return Err(NetError::Protocol(err));
+            }
+            if ack.skip_unchanged {
+                completed_bytes.fetch_add(entry.size, Ordering::Relaxed);
+                stats.lock().await.files_skipped_unchanged += 1;
+                write_frame(&mut send, &DataMessage::BatchDone).await?;
+                let _ = read_frame::<DataMessage>(&mut recv).await?;
+                return Ok(true);
+            }
+        }
+        _ => return Err(NetError::Protocol("missing FileOpenAck".to_string())),
     }
 
-    async fn send_large_file(
-        &self,
-        file_id: u64,
-        entry: &FileEntry,
-        options: &CopyOptions,
-        stats: &Arc<Mutex<ClientTransferStats>>,
-        stop_flag: &AtomicBool,
-    ) -> Result<bool, NetError> {
-        let (mut send, mut recv) = self.conn.open_bi().await?;
+    let mut adaptive = AdaptiveFileCodec::for_path(&entry.src_path, CodecId::Lz4);
+    let chunk_size = options.chunk_size.min(governor.slab_pool.slab_size());
+    let mut offset = 0u64;
+    let mut file_wire = 0u64;
+
+    while offset < entry.size {
+        if stop_flag.load(Ordering::Relaxed) {
+            active_transfers
+                .lock()
+                .unwrap()
+                .retain(|t| t.path != entry.rel_path);
+            write_frame(&mut send, &DataMessage::BatchDone).await?;
+            let _ = read_frame::<DataMessage>(&mut recv).await?;
+            return Ok(false);
+        }
+        governor.wait_if_paused().await;
+        let _slab = governor.slab_pool.acquire().await;
+
+        let src_p = entry.src_path.clone();
+        let to_read = ((entry.size - offset) as usize).min(chunk_size);
+        let cur_off = offset;
+        let raw_chunk = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            let mut f = File::open(&src_p)?;
+            f.seek(SeekFrom::Start(cur_off))?;
+            let mut buf = vec![0u8; to_read];
+            f.read_exact(&mut buf)?;
+            Ok(buf)
+        })
+        .await
+        .map_err(|e| NetError::Protocol(e.to_string()))??;
+
+        let raw_len = raw_chunk.len() as u32;
+        let mut codec_state = adaptive.clone();
+        let (codec_used, wire_payload, hash, updated_state) = governor
+            .cpu
+            .spawn_async(move || {
+                let h = blake3_hash(&raw_chunk);
+                let (c, wire) = codec_state.encode_chunk(&raw_chunk);
+                (c, wire, h, codec_state)
+            })
+            .await;
+        adaptive = updated_state;
+
+        let wire_len = wire_payload.len() as u32;
+        credits.acquire(wire_len as u64).await;
+        governor.bandwidth.acquire(wire_len as u64).await;
 
         write_frame(
             &mut send,
-            &DataMessage::FileOpen(FileOpenRequest {
-                file_id,
-                rel_path: entry.rel_path.clone(),
-                total_size: entry.size,
-                mtime_secs: entry.mtime_secs,
-                mode: entry.mode,
-                sync_check: options.sync,
-            }),
+            &DataMessage::Chunk {
+                header: ChunkHeader {
+                    file_id,
+                    byte_offset: cur_off,
+                    raw_len,
+                    wire_len,
+                    codec: codec_used,
+                    blake3_hash: hash,
+                },
+                payload: wire_payload,
+            },
         )
         .await?;
 
         match read_frame::<DataMessage>(&mut recv).await? {
-            Some(DataMessage::FileOpenAck(ack)) => {
-                if let Some(err) = ack.error {
-                    return Err(NetError::Protocol(err));
-                }
-                if ack.skip_unchanged {
-                    stats.lock().await.files_skipped_unchanged += 1;
-                    write_frame(&mut send, &DataMessage::BatchDone).await?;
-                    let _ = read_frame::<DataMessage>(&mut recv).await?;
-                    return Ok(true);
+            Some(DataMessage::Ack {
+                ok: true,
+                bytes_released,
+                chunks_released,
+                ..
+            }) => {
+                credits
+                    .release(bytes_released.max(wire_len as u64), chunks_released.max(1))
+                    .await;
+                completed_bytes.fetch_add(raw_len as u64, Ordering::Relaxed);
+                let mut st = stats.lock().await;
+                st.raw_bytes += raw_len as u64;
+                st.wire_bytes += wire_len as u64;
+                if codec_used == CodecId::Raw {
+                    st.raw_frames += 1;
+                } else {
+                    st.compressed_frames += 1;
                 }
             }
-            _ => return Err(NetError::Protocol("missing FileOpenAck".to_string())),
+            Some(DataMessage::Ack { error, .. }) => {
+                active_transfers
+                    .lock()
+                    .unwrap()
+                    .retain(|t| t.path != entry.rel_path);
+                return Err(NetError::Protocol(
+                    error.unwrap_or_else(|| "chunk rejected".to_string()),
+                ));
+            }
+            _ => {
+                active_transfers
+                    .lock()
+                    .unwrap()
+                    .retain(|t| t.path != entry.rel_path);
+                return Err(NetError::Protocol("missing chunk ack".to_string()));
+            }
         }
 
-        let mut adaptive = AdaptiveFileCodec::for_path(&entry.src_path, CodecId::Lz4);
-        let chunk_size = options.chunk_size.min(self.governor.slab_pool.slab_size());
-        let mut offset = 0u64;
-
-        while offset < entry.size {
-            if stop_flag.load(Ordering::Relaxed) {
-                write_frame(&mut send, &DataMessage::BatchDone).await?;
-                let _ = read_frame::<DataMessage>(&mut recv).await?;
-                return Ok(false);
-            }
-            self.governor.wait_if_paused().await;
-            let _slab = self.governor.slab_pool.acquire().await;
-
-            let src_p = entry.src_path.clone();
-            let to_read = ((entry.size - offset) as usize).min(chunk_size);
-            let cur_off = offset;
-            let raw_chunk = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-                let mut f = File::open(&src_p)?;
-                f.seek(SeekFrom::Start(cur_off))?;
-                let mut buf = vec![0u8; to_read];
-                f.read_exact(&mut buf)?;
-                Ok(buf)
-            })
-            .await
-            .map_err(|e| NetError::Protocol(e.to_string()))??;
-
-            let raw_len = raw_chunk.len() as u32;
-            let mut codec_state = adaptive.clone();
-            let (codec_used, wire_payload, hash, updated_state) = self
-                .governor
-                .cpu
-                .spawn_async(move || {
-                    let h = blake3_hash(&raw_chunk);
-                    let (c, wire) = codec_state.encode_chunk(&raw_chunk);
-                    (c, wire, h, codec_state)
-                })
-                .await;
-            adaptive = updated_state;
-
-            let wire_len = wire_payload.len() as u32;
-            self.credits.acquire(wire_len as u64).await;
-            self.governor.bandwidth.acquire(wire_len as u64).await;
-
-            write_frame(
-                &mut send,
-                &DataMessage::Chunk {
-                    header: ChunkHeader {
-                        file_id,
-                        byte_offset: cur_off,
-                        raw_len,
-                        wire_len,
-                        codec: codec_used,
-                        blake3_hash: hash,
-                    },
-                    payload: wire_payload,
-                },
-            )
-            .await?;
-
-            match read_frame::<DataMessage>(&mut recv).await? {
-                Some(DataMessage::Ack {
-                    ok: true,
-                    bytes_released,
-                    chunks_released,
-                    ..
-                }) => {
-                    self.credits
-                        .release(bytes_released.max(wire_len as u64), chunks_released.max(1))
-                        .await;
-                    let mut st = stats.lock().await;
-                    st.raw_bytes += raw_len as u64;
-                    st.wire_bytes += wire_len as u64;
-                    if codec_used == CodecId::Raw {
-                        st.raw_frames += 1;
-                    } else {
-                        st.compressed_frames += 1;
-                    }
-                }
-                Some(DataMessage::Ack { error, .. }) => {
-                    return Err(NetError::Protocol(
-                        error.unwrap_or_else(|| "chunk rejected".to_string()),
-                    ));
-                }
-                _ => return Err(NetError::Protocol("missing chunk ack".to_string())),
-            }
-
-            offset += raw_len as u64;
+        offset += raw_len as u64;
+        file_wire += wire_len as u64;
+        {
+            let mut list = active_transfers.lock().unwrap();
+            list.retain(|t| t.path != entry.rel_path);
+            list.push(ActiveTransfer {
+                path: entry.rel_path.clone(),
+                lane: "LARGE".to_string(),
+                codec: codec_label(codec_used).to_string(),
+                completed_bytes: offset,
+                total_bytes: entry.size,
+                wire_bytes: file_wire,
+            });
         }
-
-        write_frame(
-            &mut send,
-            &DataMessage::FileClose {
-                file_id,
-                mtime_secs: entry.mtime_secs,
-                mode: entry.mode,
-                preserve_meta: options.preserve_meta,
-            },
-        )
-        .await?;
-        let _ = read_frame::<DataMessage>(&mut recv).await?;
-
-        write_frame(&mut send, &DataMessage::BatchDone).await?;
-        let _ = read_frame::<DataMessage>(&mut recv).await?;
-
-        stats.lock().await.files_transferred += 1;
-        Ok(true)
     }
 
-    pub fn close(&self) {
-        self.conn.close(0u32.into(), b"client done");
+    active_transfers
+        .lock()
+        .unwrap()
+        .retain(|t| t.path != entry.rel_path);
+
+    write_frame(
+        &mut send,
+        &DataMessage::FileClose {
+            file_id,
+            mtime_secs: entry.mtime_secs,
+            mode: entry.mode,
+            preserve_meta: options.preserve_meta,
+        },
+    )
+    .await?;
+    let _ = read_frame::<DataMessage>(&mut recv).await?;
+
+    write_frame(&mut send, &DataMessage::BatchDone).await?;
+    let _ = read_frame::<DataMessage>(&mut recv).await?;
+
+    stats.lock().await.files_transferred += 1;
+    Ok(true)
+}
+
+fn codec_label(codec: CodecId) -> &'static str {
+    match codec {
+        CodecId::Raw => "RAW",
+        CodecId::Lz4 => "LZ4",
+        CodecId::Zstd => "ZSTD",
     }
+}
+
+fn summarize_issues(issues: &[IssueRecord]) -> (IssueCounts, Vec<IssueSummaryItem>) {
+    let mut counts = IssueCounts::default();
+    for iss in issues {
+        match iss.status {
+            IssueStatus::Retry => counts.retry += 1,
+            IssueStatus::Manual => counts.manual += 1,
+            IssueStatus::Skipped => counts.skipped += 1,
+        }
+    }
+    let recent = issues
+        .iter()
+        .rev()
+        .take(25)
+        .map(|iss| IssueSummaryItem {
+            status: iss.status.as_str().to_string(),
+            reason: iss.reason.to_string(),
+            src: iss.src.clone(),
+            dst: iss.dst.clone(),
+        })
+        .collect();
+    (counts, recent)
 }
 
 #[cfg(test)]
@@ -675,10 +1152,29 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(cli_gov.active_limits().max_cpu_percent, 75);
 
+        let (tel_tx, tel_rx) = watch::channel(TelemetrySnapshot::default());
         let stats = client
-            .copy_path(&src_dir, &state_dir, &CopyOptions::default())
+            .copy_path_with_telemetry(
+                &src_dir,
+                &state_dir,
+                &CopyOptions::default(),
+                Arc::new(AtomicBool::new(false)),
+                Some(tel_tx),
+            )
             .await
             .unwrap();
+
+        let final_snap = tel_rx.borrow().clone();
+        assert!(final_snap.finished);
+        assert_eq!(final_snap.mode, OperatingMode::ClientServer);
+        assert_eq!(final_snap.completed_files, 28);
+        assert_eq!(final_snap.raw_bytes_processed, stats.raw_bytes);
+        assert_eq!(final_snap.wire_bytes_processed, stats.wire_bytes);
+        assert_eq!(server.stats.files_received.load(Ordering::Relaxed), 28);
+        assert_eq!(
+            server.stats.raw_bytes_received.load(Ordering::Relaxed),
+            stats.raw_bytes
+        );
 
         assert_eq!(stats.files_transferred, 28);
         assert!(stats.raw_frames >= 1, "expected RAW frames for .zst/.jpg");

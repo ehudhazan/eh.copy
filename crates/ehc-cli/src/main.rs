@@ -5,19 +5,19 @@ use ehc_core::config::{CompiledConfig, EhcopyConfig};
 use ehc_core::manifest::parse_manifest_file;
 use ehc_core::types::{
     parse_byte_size, parse_cpu_percent, parse_speed_bps, ClockInfo, ControlMessage, CopyOptions,
-    OperatingMode, RemoteTarget, ResourceLimits, TelemetrySnapshot,
+    NodeRole, OperatingMode, RemoteTarget, ResourceLimits, TelemetrySnapshot,
 };
 use ehc_governor::{ResourceGovernor, ScheduleEvaluator};
 use ehc_ipc::{IpcClient, IpcServer};
 use ehc_net::{generate_random_token, EhcopyClient, EhcopyServer};
 use ehc_storage::StandaloneEngine;
 use ehc_tui::run_tui_loop;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 
 #[derive(Parser, Debug)]
@@ -310,6 +310,111 @@ fn spawn_control_loop(
     })
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn spawn_progress_printer(
+    mut telemetry_rx: watch::Receiver<TelemetrySnapshot>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last_print = Instant::now() - Duration::from_secs(2);
+        loop {
+            if telemetry_rx.changed().await.is_err() {
+                break;
+            }
+            let snap = telemetry_rx.borrow().clone();
+            if snap.finished {
+                break;
+            }
+            if last_print.elapsed() < Duration::from_secs(1) {
+                continue;
+            }
+            last_print = Instant::now();
+            let pct = if snap.total_bytes > 0 {
+                (snap.completed_bytes as f64 / snap.total_bytes as f64 * 100.0).min(100.0)
+            } else if snap.total_files > 0 {
+                (snap.completed_files as f64 / snap.total_files as f64 * 100.0).min(100.0)
+            } else {
+                0.0
+            };
+            let scan_tag = if snap.scanning { " (scanning)" } else { "" };
+            let wire_part = if snap.wire_bytes_processed > 0
+                && snap.wire_bytes_processed != snap.raw_bytes_processed
+            {
+                format!(" | wire {}", format_bytes(snap.wire_bytes_processed))
+            } else {
+                String::new()
+            };
+            let eta_part = match snap.eta_secs {
+                Some(s) if s > 0 => format!(" | ETA {}s", s),
+                _ => String::new(),
+            };
+            println!(
+                "[{:5.1}%] {}/{} files | {} / {} | {}/s{}{}{}",
+                pct,
+                snap.completed_files,
+                snap.total_files,
+                format_bytes(snap.completed_bytes),
+                format_bytes(snap.total_bytes),
+                format_bytes(snap.current_speed_bps),
+                wire_part,
+                eta_part,
+                scan_tag,
+            );
+            let _ = std::io::stdout().flush();
+        }
+    })
+}
+
+fn spawn_remote_control_loop(
+    gov: Arc<ResourceGovernor>,
+    client: Arc<EhcopyClient>,
+    stop_flag: Arc<AtomicBool>,
+    mut cmd_rx: mpsc::Receiver<ControlMessage>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    stop_flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+                msg = cmd_rx.recv() => {
+                    match msg {
+                        Some(ControlMessage::SetLimits(lim)) => {
+                            let _ = client.set_limits(lim).await;
+                        }
+                        Some(ControlMessage::Pause) => gov.set_paused(true),
+                        Some(ControlMessage::Resume) => gov.set_paused(false),
+                        Some(ControlMessage::Shutdown) => {
+                            stop_flag.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        None => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    })
+}
+
 fn spawn_json_printer(
     mut telemetry_rx: watch::Receiver<TelemetrySnapshot>,
 ) -> tokio::task::JoinHandle<()> {
@@ -331,12 +436,18 @@ fn spawn_json_printer(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let default_log = match &cli.command {
+        Commands::Serve { json: false, .. } => "info",
+        _ => "error",
+    };
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_log));
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(env_filter)
         .with_writer(std::io::stderr)
         .init();
-
-    let cli = Cli::parse();
 
     match cli.command {
         Commands::Copy {
@@ -378,46 +489,96 @@ async fn main() -> Result<()> {
                 let remote = RemoteTarget::parse(&dst)?;
                 let tok =
                     token.context("--token is required when copying to ehcopy:// remote target")?;
-                let stop_sig = Arc::clone(&stop_flag);
-                tokio::spawn(async move {
-                    if tokio::signal::ctrl_c().await.is_ok() {
-                        stop_sig.store(true, Ordering::SeqCst);
-                    }
+                let client =
+                    Arc::new(EhcopyClient::connect(&remote, &tok, Arc::clone(&gov)).await?);
+
+                let (tel_tx, tel_rx) = watch::channel(TelemetrySnapshot {
+                    mode: OperatingMode::ClientServer,
+                    role: NodeRole::Client,
+                    source_clock: ClockInfo::now_local(),
+                    target_clock: client.server_clock,
+                    active_limits: gov.active_limits(),
+                    ..TelemetrySnapshot::default()
                 });
-                let client = EhcopyClient::connect(&remote, &tok, Arc::clone(&gov)).await?;
-                let stats = client
-                    .copy_path_cancellable(Path::new(&src), &state, &opts, Arc::clone(&stop_flag))
-                    .await?;
-                client.close();
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "mode": "CLIENT-SERVER",
-                            "files_transferred": stats.files_transferred,
-                            "files_skipped_unchanged": stats.files_skipped_unchanged,
-                            "files_skipped_resumed": stats.files_skipped_resumed,
-                            "raw_bytes": stats.raw_bytes,
-                            "wire_bytes": stats.wire_bytes,
-                            "stopped": stats.stopped,
-                            "finished": true,
-                        })
-                    );
-                } else if stats.stopped {
-                    println!(
-                        "Stopped cleanly: {} files transferred ({} resumed). Re-run with --resume --state {} to continue.",
-                        stats.files_transferred,
-                        stats.files_skipped_resumed,
-                        state.display()
-                    );
+                let (cmd_tx, cmd_rx) = mpsc::channel(32);
+                let _ipc = IpcServer::start(&state, tel_rx.clone(), cmd_tx.clone()).ok();
+                let _ctrl = spawn_remote_control_loop(
+                    Arc::clone(&gov),
+                    Arc::clone(&client),
+                    Arc::clone(&stop_flag),
+                    cmd_rx,
+                );
+
+                let use_tui = !json && !no_tui && std::io::stdout().is_terminal();
+                let copy_start = Instant::now();
+                if !json && !use_tui {
+                    println!("Connected to {}", dst);
+                    let _ = std::io::stdout().flush();
+                }
+                let json_task = if json {
+                    Some(spawn_json_printer(tel_rx.clone()))
                 } else {
-                    println!(
-                        "Completed: {} files ({} resumed, {} raw bytes, {} wire bytes)",
-                        stats.files_transferred,
-                        stats.files_skipped_resumed,
-                        stats.raw_bytes,
-                        stats.wire_bytes
-                    );
+                    None
+                };
+                let tui_task = if use_tui {
+                    let rx = tel_rx.clone();
+                    let tx = cmd_tx.clone();
+                    Some(tokio::spawn(async move {
+                        let _ = run_tui_loop(rx, tx, true).await;
+                    }))
+                } else {
+                    None
+                };
+                let progress_task = if !json && !use_tui {
+                    Some(spawn_progress_printer(tel_rx.clone()))
+                } else {
+                    None
+                };
+
+                let stats = client
+                    .copy_path_with_telemetry(
+                        Path::new(&src),
+                        &state,
+                        &opts,
+                        Arc::clone(&stop_flag),
+                        Some(tel_tx),
+                    )
+                    .await?;
+
+                if let Some(t) = tui_task {
+                    let _ = t.await;
+                }
+                if let Some(j) = json_task {
+                    let _ = j.await;
+                }
+                if let Some(p) = progress_task {
+                    let _ = p.await;
+                }
+                client.close();
+
+                if !json {
+                    let elapsed = copy_start.elapsed().as_secs_f64().max(0.001);
+                    let avg_bps = (stats.raw_bytes as f64 / elapsed) as u64;
+                    if stats.stopped {
+                        println!(
+                            "Stopped cleanly: {} files transferred ({} resumed) in {:.1}s. Re-run with --resume --state {} to continue.",
+                            stats.files_transferred,
+                            stats.files_skipped_resumed,
+                            elapsed,
+                            state.display()
+                        );
+                    } else {
+                        println!(
+                            "Completed: {} files ({} resumed, {} raw, {} wire) in {:.1}s ({}/s)",
+                            stats.files_transferred,
+                            stats.files_skipped_resumed,
+                            format_bytes(stats.raw_bytes),
+                            format_bytes(stats.wire_bytes),
+                            elapsed,
+                            format_bytes(avg_bps),
+                        );
+                    }
+                    let _ = std::io::stdout().flush();
                 }
                 return Ok(());
             }
@@ -442,6 +603,11 @@ async fn main() -> Result<()> {
             } else {
                 None
             };
+            let progress_task = if !json && !use_tui {
+                Some(spawn_progress_printer(tel_rx.clone()))
+            } else {
+                None
+            };
 
             let engine = StandaloneEngine::new(Arc::clone(&gov), opts, state.clone(), Some(tel_tx))
                 .with_stop_flag(stop_flag);
@@ -452,6 +618,9 @@ async fn main() -> Result<()> {
             }
             if let Some(j) = json_task {
                 let _ = j.await;
+            }
+            if let Some(p) = progress_task {
+                let _ = p.await;
             }
 
             if !json {
@@ -504,6 +673,7 @@ async fn main() -> Result<()> {
                 EhcopyServer::start(listen, root.clone(), tok.clone(), Arc::clone(&gov)).await?;
             let (tel_tx, tel_rx) = watch::channel(TelemetrySnapshot {
                 mode: OperatingMode::ClientServer,
+                role: NodeRole::Server,
                 active_limits: gov.active_limits(),
                 ..TelemetrySnapshot::default()
             });
@@ -527,21 +697,156 @@ async fn main() -> Result<()> {
                 println!("Attach live TUI: ehcopy attach --state {}", state.display());
             }
 
-            // Periodic telemetry heartbeat + IPC command forwarding
+            // Periodic telemetry heartbeat + server progress logs
             let gov_hb = Arc::clone(&gov);
+            let srv_stats = Arc::clone(&server.stats);
             let hb_task = tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(250));
+                let mut prev_bytes = 0u64;
+                let mut prev_files = 0u64;
+                let mut prev_ts = Instant::now();
+                let mut last_log = Instant::now();
+                let mut history = Vec::with_capacity(240);
+                let start_time = Instant::now();
                 loop {
                     interval.tick().await;
                     let now = ClockInfo::now_local();
+                    let raw_bytes = srv_stats.raw_bytes_received.load(Ordering::Relaxed);
+                    let wire_bytes = srv_stats.wire_bytes_received.load(Ordering::Relaxed);
+                    let files = srv_stats.files_received.load(Ordering::Relaxed);
+                    let skipped = srv_stats.files_skipped_unchanged.load(Ordering::Relaxed);
+                    let conns = srv_stats.active_connections.load(Ordering::Relaxed);
+                    let raw_frames = srv_stats.raw_frames.load(Ordering::Relaxed);
+                    let compressed_frames = srv_stats.compressed_frames.load(Ordering::Relaxed);
+                    let client_snap = srv_stats.client_telemetry.lock().unwrap().clone();
+
+                    let dt = prev_ts.elapsed().as_secs_f64().max(0.001);
+                    let delta = raw_bytes.saturating_sub(prev_bytes);
+                    let speed_bps = (delta as f64 / dt) as u64;
+                    prev_bytes = raw_bytes;
+                    prev_ts = Instant::now();
+
+                    let bar_mbps = if speed_bps > 0 {
+                        ((speed_bps as f64 / (1024.0 * 1024.0)).ceil() as u64).max(1)
+                    } else {
+                        0
+                    };
+                    if bar_mbps > 0 || !history.is_empty() {
+                        history.push(bar_mbps);
+                        if history.len() > 240 {
+                            history.remove(0);
+                        }
+                    }
+
+                    let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
+                    let files_per_sec = files as f64 / elapsed;
+
+                    if !json
+                        && last_log.elapsed() >= Duration::from_secs(2)
+                        && (delta > 0 || files != prev_files)
+                    {
+                        last_log = Instant::now();
+                        prev_files = files;
+                        println!(
+                            "[serve] {} active conn(s) | {} files | {} raw ({} wire) | {}/s",
+                            conns,
+                            files,
+                            format_bytes(raw_bytes),
+                            format_bytes(wire_bytes),
+                            format_bytes(speed_bps),
+                        );
+                        let _ = std::io::stdout().flush();
+                    }
+
+                    let (
+                        source_clock,
+                        total_bytes,
+                        completed_bytes,
+                        total_files,
+                        completed_files,
+                        total_folders,
+                        completed_folders,
+                        scanning,
+                        eta_secs,
+                        active_transfers,
+                        small_lane_workers,
+                        large_lane_workers,
+                        sess_raw_bytes,
+                        sess_wire_bytes,
+                        sess_raw_frames,
+                        sess_comp_frames,
+                        sess_fps,
+                    ) = if let Some(cs) = client_snap {
+                        (
+                            cs.source_clock,
+                            cs.total_bytes,
+                            cs.completed_bytes,
+                            cs.total_files,
+                            cs.completed_files,
+                            cs.total_folders,
+                            cs.completed_folders,
+                            cs.scanning,
+                            cs.eta_secs,
+                            cs.active_transfers,
+                            cs.small_lane_workers,
+                            cs.large_lane_workers,
+                            cs.raw_bytes_processed,
+                            cs.wire_bytes_processed,
+                            cs.raw_frames,
+                            cs.compressed_frames,
+                            cs.files_per_sec,
+                        )
+                    } else {
+                        (
+                            now,
+                            0,
+                            raw_bytes,
+                            0,
+                            files + skipped,
+                            0,
+                            0,
+                            conns > 0,
+                            None,
+                            Vec::new(),
+                            if conns > 0 { 1 } else { 0 },
+                            if conns > 0 { 1 } else { 0 },
+                            raw_bytes,
+                            wire_bytes,
+                            raw_frames,
+                            compressed_frames,
+                            files_per_sec,
+                        )
+                    };
+
                     let _ = tel_tx.send(TelemetrySnapshot {
                         mode: OperatingMode::ClientServer,
-                        source_clock: now,
+                        role: NodeRole::Server,
+                        source_clock,
                         target_clock: now,
+                        total_bytes,
+                        completed_bytes,
+                        total_files,
+                        completed_files,
+                        total_folders,
+                        completed_folders,
+                        skipped_unchanged_files: skipped,
+                        current_speed_bps: speed_bps,
+                        speed_history_mbps: history.clone(),
+                        files_per_sec: sess_fps,
+                        raw_bytes_processed: sess_raw_bytes,
+                        wire_bytes_processed: sess_wire_bytes,
+                        raw_frames: sess_raw_frames,
+                        compressed_frames: sess_comp_frames,
+                        active_connections: conns,
+                        active_transfers,
                         active_limits: gov_hb.active_limits(),
                         ram_used_bytes: gov_hb.slab_pool.in_use_bytes(),
                         cpu_percent: gov_hb.cpu.max_cpu_percent(),
+                        small_lane_workers,
+                        large_lane_workers,
+                        scanning,
                         paused: gov_hb.is_paused(),
+                        eta_secs,
                         ..TelemetrySnapshot::default()
                     });
                 }
@@ -652,6 +957,11 @@ async fn main() -> Result<()> {
                 } else {
                     None
                 };
+                let progress_task = if !json && !use_tui {
+                    Some(spawn_progress_printer(tel_rx.clone()))
+                } else {
+                    None
+                };
 
                 let engine = StandaloneEngine::new(
                     Arc::clone(&gov),
@@ -667,6 +977,9 @@ async fn main() -> Result<()> {
                 }
                 if let Some(j) = json_task {
                     let _ = j.await;
+                }
+                if let Some(p) = progress_task {
+                    let _ = p.await;
                 }
 
                 if !json {
@@ -688,10 +1001,64 @@ async fn main() -> Result<()> {
                     token.context("--token is required for ehcopy:// targets in batch/manifest")?;
                 for pair in remote_pairs {
                     let target = RemoteTarget::parse(&pair.dst)?;
-                    let client = EhcopyClient::connect(&target, &tok, Arc::clone(&gov)).await?;
+                    let client =
+                        Arc::new(EhcopyClient::connect(&target, &tok, Arc::clone(&gov)).await?);
+                    let (tel_tx, tel_rx) = watch::channel(TelemetrySnapshot {
+                        mode: OperatingMode::ClientServer,
+                        source_clock: ClockInfo::now_local(),
+                        target_clock: client.server_clock,
+                        active_limits: gov.active_limits(),
+                        ..TelemetrySnapshot::default()
+                    });
+                    let (cmd_tx, cmd_rx) = mpsc::channel(32);
+                    let _ipc = IpcServer::start(&state, tel_rx.clone(), cmd_tx.clone()).ok();
+                    let _ctrl = spawn_remote_control_loop(
+                        Arc::clone(&gov),
+                        Arc::clone(&client),
+                        Arc::clone(&stop_flag),
+                        cmd_rx,
+                    );
+
+                    let use_tui = !json && !no_tui && std::io::stdout().is_terminal();
+                    let json_task = if json {
+                        Some(spawn_json_printer(tel_rx.clone()))
+                    } else {
+                        None
+                    };
+                    let tui_task = if use_tui {
+                        let rx = tel_rx.clone();
+                        let tx = cmd_tx.clone();
+                        Some(tokio::spawn(async move {
+                            let _ = run_tui_loop(rx, tx, true).await;
+                        }))
+                    } else {
+                        None
+                    };
+                    let progress_task = if !json && !use_tui {
+                        Some(spawn_progress_printer(tel_rx.clone()))
+                    } else {
+                        None
+                    };
+
                     let stats = client
-                        .copy_path(Path::new(&pair.src), &state, &opts)
+                        .copy_path_with_telemetry(
+                            Path::new(&pair.src),
+                            &state,
+                            &opts,
+                            Arc::clone(&stop_flag),
+                            Some(tel_tx),
+                        )
                         .await?;
+
+                    if let Some(t) = tui_task {
+                        let _ = t.await;
+                    }
+                    if let Some(j) = json_task {
+                        let _ = j.await;
+                    }
+                    if let Some(p) = progress_task {
+                        let _ = p.await;
+                    }
                     client.close();
                     if !json {
                         println!(

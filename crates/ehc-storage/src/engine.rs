@@ -10,16 +10,17 @@ use chrono::Local;
 use ehc_core::batch::BatchPair;
 use ehc_core::manifest::{write_manifest, IssueReason, IssueRecord, IssueStatus};
 use ehc_core::types::{
-    ClockInfo, CopyOptions, IssueCounts, IssueSummaryItem, OperatingMode, TelemetrySnapshot,
+    ActiveTransfer, ClockInfo, CopyOptions, IssueCounts, IssueSummaryItem, NodeRole, OperatingMode,
+    TelemetrySnapshot,
 };
 use ehc_governor::ResourceGovernor;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, watch, Notify};
 
 /// Bounded streaming queue size so the background scanner pauses automatically
 /// when copy workers are busy, avoiding upfront metadata/listing I/O storms.
@@ -99,7 +100,7 @@ impl StandaloneEngine {
             .map(|p| probe_topology(Path::new(&p.src), Path::new(&p.dst)))
             .unwrap_or(StorageTopology::CrossDriveLocal);
 
-        let worker_concurrency = match topology {
+        let base_min_lanes = match topology {
             StorageTopology::SamePhysicalDisk => 2,
             StorageTopology::CrossDriveLocal => 4,
             StorageTopology::NetworkShareUnc => 8,
@@ -113,6 +114,10 @@ impl StandaloneEngine {
         let completed_files = Arc::new(AtomicU64::new(0));
         let completed_dirs_set: Arc<Mutex<std::collections::HashSet<PathBuf>>> =
             Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let active_transfers: Arc<Mutex<Vec<ActiveTransfer>>> = Arc::new(Mutex::new(Vec::new()));
+        let in_flight_small = Arc::new(AtomicUsize::new(0));
+        let in_flight_large = Arc::new(AtomicUsize::new(0));
+        let lane_notify = Arc::new(Notify::new());
         let skipped_unchanged = Arc::new(AtomicU64::new(0));
         let skipped_resumed = Arc::new(AtomicU64::new(0));
         let current_pair = Arc::new(AtomicU64::new(1));
@@ -131,6 +136,9 @@ impl StandaloneEngine {
             let cb = Arc::clone(&completed_bytes);
             let cf = Arc::clone(&completed_files);
             let cdirs = Arc::clone(&completed_dirs_set);
+            let act_tr = Arc::clone(&active_transfers);
+            let if_small = Arc::clone(&in_flight_small);
+            let if_large = Arc::clone(&in_flight_large);
             let su = Arc::clone(&skipped_unchanged);
             let sr = Arc::clone(&skipped_resumed);
             let cp = Arc::clone(&current_pair);
@@ -140,7 +148,7 @@ impl StandaloneEngine {
             tokio::spawn(async move {
                 let mut prev_bytes = 0u64;
                 let mut prev_ts = Instant::now();
-                let mut history = Vec::with_capacity(60);
+                let mut history = Vec::with_capacity(240);
                 while !stop.load(Ordering::Relaxed) {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     let total_files = df.load(Ordering::Relaxed);
@@ -156,9 +164,16 @@ impl StandaloneEngine {
                     prev_bytes = now_bytes;
                     prev_ts = Instant::now();
 
-                    history.push(speed_bps / (1024 * 1024));
-                    if history.len() > 60 {
-                        history.remove(0);
+                    let bar_mbps = if speed_bps > 0 {
+                        ((speed_bps as f64 / (1024.0 * 1024.0)).ceil() as u64).max(1)
+                    } else {
+                        0
+                    };
+                    if bar_mbps > 0 || !history.is_empty() {
+                        history.push(bar_mbps);
+                        if history.len() > 240 {
+                            history.remove(0);
+                        }
                     }
 
                     let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
@@ -170,9 +185,11 @@ impl StandaloneEngine {
                     };
 
                     let (counts, recent) = summarize_issues(&iss.lock().unwrap());
+                    let active_list = act_tr.lock().unwrap().clone();
                     let now_clock = ClockInfo::now_local();
                     let snap = TelemetrySnapshot {
                         mode,
+                        role: NodeRole::Standalone,
                         source_clock: now_clock,
                         target_clock: now_clock,
                         active_schedule: "default".to_string(),
@@ -189,11 +206,15 @@ impl StandaloneEngine {
                         files_per_sec,
                         raw_bytes_processed: now_bytes,
                         wire_bytes_processed: now_bytes,
+                        raw_frames: 0,
+                        compressed_frames: 0,
+                        active_connections: 0,
+                        active_transfers: active_list,
                         active_limits: gov.active_limits(),
                         ram_used_bytes: gov.slab_pool.in_use_bytes(),
                         cpu_percent: gov.cpu.max_cpu_percent(),
-                        small_lane_workers: (worker_concurrency / 2).max(1) as u32,
-                        large_lane_workers: (worker_concurrency / 2).max(1) as u32,
+                        small_lane_workers: if_small.load(Ordering::Relaxed) as u32,
+                        large_lane_workers: if_large.load(Ordering::Relaxed) as u32,
                         pair_current: cp.load(Ordering::Relaxed),
                         pair_total,
                         scanning: is_scanning,
@@ -240,7 +261,6 @@ impl StandaloneEngine {
             sc_scan.store(false, Ordering::SeqCst);
         });
 
-        let sem = Arc::new(Semaphore::new(worker_concurrency));
         let mut active_handles = Vec::new();
 
         while let Some(entry) = rx.recv().await {
@@ -264,12 +284,33 @@ impl StandaloneEngine {
                 }
             }
 
-            let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+            // Dynamic lane gate: scales live as user adjusts RAM/CPU limits in [l]
+            loop {
+                let total_in_flight = in_flight_small.load(Ordering::Relaxed)
+                    + in_flight_large.load(Ordering::Relaxed);
+                if total_in_flight < self.governor.target_parallel_lanes(base_min_lanes) {
+                    break;
+                }
+                let notified = lane_notify.notified();
+                let _ = tokio::time::timeout(Duration::from_millis(50), notified).await;
+            }
+
+            let is_small = entry.size < self.options.small_file_threshold;
+            let lane_counter = if is_small {
+                in_flight_small.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(&in_flight_small)
+            } else {
+                in_flight_large.fetch_add(1, Ordering::Relaxed);
+                Arc::clone(&in_flight_large)
+            };
+            let notify = Arc::clone(&lane_notify);
+
             let gov = Arc::clone(&self.governor);
             let opts = self.options.clone();
             let cb = Arc::clone(&completed_bytes);
             let cf = Arc::clone(&completed_files);
             let cdirs = Arc::clone(&completed_dirs_set);
+            let act_tr = Arc::clone(&active_transfers);
             let su = Arc::clone(&skipped_unchanged);
             let cp_pair = Arc::clone(&current_pair);
             let iss = Arc::clone(&issues_shared);
@@ -277,9 +318,28 @@ impl StandaloneEngine {
             let stop_w = Arc::clone(&self.stop_flag);
 
             active_handles.push(tokio::spawn(async move {
-                let _permit = permit;
                 cp_pair.store((entry.pair_index + 1) as u64, Ordering::Relaxed);
-                match copy_one_entry(&entry, &opts, &gov, topology, &stop_w).await {
+                let rel_key = entry.rel_path.clone();
+                {
+                    let mut list = act_tr.lock().unwrap();
+                    if list.len() < 32 {
+                        list.push(ActiveTransfer {
+                            path: rel_key.clone(),
+                            lane: if is_small {
+                                "SMALL".to_string()
+                            } else {
+                                "LARGE".to_string()
+                            },
+                            codec: "RAW".to_string(),
+                            completed_bytes: 0,
+                            total_bytes: entry.size,
+                            wire_bytes: 0,
+                        });
+                    }
+                }
+                let res = copy_one_entry(&entry, &opts, &gov, topology, &stop_w).await;
+                act_tr.lock().unwrap().retain(|t| t.path != rel_key);
+                match res {
                     Ok(EntryOutcome::Copied(bytes)) => {
                         if let Some(parent) = entry.dst_path.parent() {
                             cdirs.lock().unwrap().insert(parent.to_path_buf());
@@ -309,10 +369,12 @@ impl StandaloneEngine {
                         iss.lock().unwrap().push(issue);
                     }
                 }
+                lane_counter.fetch_sub(1, Ordering::Relaxed);
+                notify.notify_waiters();
             }));
 
             // Periodically reap finished task handles to keep memory O(concurrency)
-            if active_handles.len() >= worker_concurrency * 8 {
+            if active_handles.len() >= 64 {
                 active_handles.retain(|h: &tokio::task::JoinHandle<()>| !h.is_finished());
             }
         }
@@ -354,6 +416,7 @@ impl StandaloneEngine {
             let now_clock = ClockInfo::now_local();
             let _ = tx.send(TelemetrySnapshot {
                 mode,
+                role: NodeRole::Standalone,
                 source_clock: now_clock,
                 target_clock: now_clock,
                 active_schedule: "default".to_string(),
@@ -373,6 +436,10 @@ impl StandaloneEngine {
                 files_per_sec: 0.0,
                 raw_bytes_processed: bytes_copied,
                 wire_bytes_processed: bytes_copied,
+                raw_frames: 0,
+                compressed_frames: 0,
+                active_connections: 0,
+                active_transfers: Vec::new(),
                 active_limits: self.governor.active_limits(),
                 ram_used_bytes: 0,
                 cpu_percent: self.governor.cpu.max_cpu_percent(),

@@ -2,7 +2,7 @@ use crate::framing::{read_frame, write_frame};
 use crate::tls::{compute_auth_tag, generate_ephemeral_cert, make_server_config, verify_auth_tag};
 use crate::NetError;
 use ehc_codec::{blake3_hash, decode_payload};
-use ehc_core::types::{ClockInfo, ControlMessage, ResourceLimits};
+use ehc_core::types::{ClockInfo, CodecId, ControlMessage, ResourceLimits, TelemetrySnapshot};
 use ehc_core::wire::{DataMessage, FileOpenResponse, HandshakeRequest, HandshakeResponse};
 use ehc_governor::ResourceGovernor;
 use ehc_storage::fastpath::{apply_metadata, preallocate_file, read_meta_mtime_mode};
@@ -12,13 +12,27 @@ use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
+
+#[derive(Debug, Default)]
+pub struct ServerStats {
+    pub active_connections: AtomicU64,
+    pub files_received: AtomicU64,
+    pub files_skipped_unchanged: AtomicU64,
+    pub raw_bytes_received: AtomicU64,
+    pub wire_bytes_received: AtomicU64,
+    pub raw_frames: AtomicU64,
+    pub compressed_frames: AtomicU64,
+    pub client_telemetry: std::sync::Mutex<Option<TelemetrySnapshot>>,
+}
 
 pub struct ServerHandle {
     pub local_addr: SocketAddr,
     pub token: String,
     pub cert_fingerprint: [u8; 32],
+    pub stats: Arc<ServerStats>,
     control_tx: broadcast::Sender<ControlMessage>,
     endpoint: Endpoint,
 }
@@ -53,10 +67,12 @@ impl EhcopyServer {
         let local_addr = endpoint.local_addr()?;
 
         let (control_tx, _) = broadcast::channel::<ControlMessage>(64);
+        let stats = Arc::new(ServerStats::default());
         let handle = ServerHandle {
             local_addr,
             token: token.clone(),
             cert_fingerprint: fingerprint,
+            stats: Arc::clone(&stats),
             control_tx: control_tx.clone(),
             endpoint: endpoint.clone(),
         };
@@ -67,13 +83,24 @@ impl EhcopyServer {
                 let tok = token.clone();
                 let gov = Arc::clone(&governor);
                 let ctrl_tx = control_tx.clone();
+                let srv_stats = Arc::clone(&stats);
                 tokio::spawn(async move {
                     if let Ok(conn) = incoming.await {
-                        if let Err(e) =
-                            handle_connection(conn, root, tok, fingerprint, gov, ctrl_tx).await
+                        srv_stats.active_connections.fetch_add(1, Ordering::Relaxed);
+                        if let Err(e) = handle_connection(
+                            conn,
+                            root,
+                            tok,
+                            fingerprint,
+                            gov,
+                            ctrl_tx,
+                            Arc::clone(&srv_stats),
+                        )
+                        .await
                         {
-                            tracing::debug!("client connection ended: {}", e);
+                            tracing::warn!("client connection ended: {}", e);
                         }
+                        srv_stats.active_connections.fetch_sub(1, Ordering::Relaxed);
                     }
                 });
             }
@@ -90,7 +117,10 @@ async fn handle_connection(
     cert_fingerprint: [u8; 32],
     governor: Arc<ResourceGovernor>,
     server_ctrl_tx: broadcast::Sender<ControlMessage>,
+    stats: Arc<ServerStats>,
 ) -> Result<(), NetError> {
+    let peer = conn.remote_address();
+    let conn_start = std::time::Instant::now();
     // Stream 1: Dedicated High-Priority Control Stream
     let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
     let Some(hs) = read_frame::<HandshakeRequest>(&mut ctrl_recv).await? else {
@@ -99,6 +129,7 @@ async fn handle_connection(
 
     let expected_tag = compute_auth_tag(&token, &cert_fingerprint, &hs.client_nonce);
     if !verify_auth_tag(&expected_tag, &hs.auth_tag) {
+        tracing::warn!("auth rejected from {}: invalid pairing token", peer);
         let _ = write_frame(
             &mut ctrl_send,
             &HandshakeResponse {
@@ -111,11 +142,42 @@ async fn handle_connection(
             },
         )
         .await;
+        let _ = ctrl_send.finish();
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(250), ctrl_send.stopped())
+            .await;
         return Err(NetError::AuthFailed("invalid pairing token".to_string()));
     }
 
-    let base_dir = safe_join(&root_dir, &hs.target_subpath)?;
-    std::fs::create_dir_all(&base_dir)?;
+    let base_dir = match safe_join(&root_dir, &hs.target_subpath)
+        .and_then(|p| std::fs::create_dir_all(&p).map(|_| p).map_err(NetError::from))
+    {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("handshake target error from {}: {}", peer, e);
+            let _ = write_frame(
+                &mut ctrl_send,
+                &HandshakeResponse {
+                    accepted: false,
+                    error: Some(e.to_string()),
+                    server_clock: ClockInfo::now_local(),
+                    server_limits: governor.active_limits(),
+                    initial_credit_bytes: 0,
+                    initial_credit_chunks: 0,
+                },
+            )
+            .await;
+            let _ = ctrl_send.finish();
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(250), ctrl_send.stopped())
+                    .await;
+            return Err(e);
+        }
+    };
+    tracing::info!(
+        "client connected: {} -> /{}",
+        peer,
+        hs.target_subpath.trim_start_matches('/')
+    );
 
     let initial_credit_bytes = governor.slab_pool.max_bytes().max(4 * 1024 * 1024);
     let initial_credit_chunks =
@@ -161,6 +223,7 @@ async fn handle_connection(
 
     let gov_in = Arc::clone(&governor);
     let ctrl_send_in = Arc::clone(&ctrl_send);
+    let stats_in = Arc::clone(&stats);
     let in_task = tokio::spawn(async move {
         while let Ok(Some(msg)) = read_frame::<ControlMessage>(&mut ctrl_recv).await {
             match msg {
@@ -169,6 +232,9 @@ async fn handle_connection(
                     let effective = gov_in.apply_limits(requested);
                     let mut s = ctrl_send_in.lock().await;
                     let _ = write_frame(&mut s, &ControlMessage::SetLimits(effective)).await;
+                }
+                ControlMessage::Telemetry(snap) => {
+                    *stats_in.client_telemetry.lock().unwrap() = Some(*snap);
                 }
                 ControlMessage::Pause => gov_in.set_paused(true),
                 ControlMessage::Resume => gov_in.set_paused(false),
@@ -179,6 +245,10 @@ async fn handle_connection(
     });
 
     let open_files: Arc<Mutex<HashMap<u64, PathBuf>>> = Arc::new(Mutex::new(HashMap::new()));
+    let conn_files = Arc::new(AtomicU64::new(0));
+    let conn_skipped = Arc::new(AtomicU64::new(0));
+    let conn_raw = Arc::new(AtomicU64::new(0));
+    let conn_wire = Arc::new(AtomicU64::new(0));
 
     // Accept multiplexed data streams
     loop {
@@ -189,12 +259,21 @@ async fn handle_connection(
         let base = base_dir.clone();
         let files = Arc::clone(&open_files);
         let gov = Arc::clone(&governor);
+        let st = Arc::clone(&stats);
+        let cf = Arc::clone(&conn_files);
+        let cs = Arc::clone(&conn_skipped);
+        let cr = Arc::clone(&conn_raw);
+        let cw = Arc::clone(&conn_wire);
         tokio::spawn(async move {
             let (mut send, mut recv) = stream;
             while let Ok(Some(msg)) = read_frame::<DataMessage>(&mut recv).await {
                 match msg {
                     DataMessage::FileOpen(req) => {
                         let resp = handle_file_open(&base, &req, &files).await;
+                        if resp.skip_unchanged {
+                            st.files_skipped_unchanged.fetch_add(1, Ordering::Relaxed);
+                            cs.fetch_add(1, Ordering::Relaxed);
+                        }
                         if write_frame(&mut send, &DataMessage::FileOpenAck(resp))
                             .await
                             .is_err()
@@ -203,13 +282,44 @@ async fn handle_connection(
                         }
                     }
                     DataMessage::Chunk { header, payload } => {
+                        let raw_len = header.raw_len as u64;
+                        let wire_len = payload.len() as u64;
+                        let is_raw = header.codec == CodecId::Raw;
                         let ack = handle_chunk(header, payload, &files, &gov).await;
+                        if matches!(ack, DataMessage::Ack { ok: true, .. }) {
+                            st.raw_bytes_received.fetch_add(raw_len, Ordering::Relaxed);
+                            st.wire_bytes_received.fetch_add(wire_len, Ordering::Relaxed);
+                            if is_raw {
+                                st.raw_frames.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                st.compressed_frames.fetch_add(1, Ordering::Relaxed);
+                            }
+                            cr.fetch_add(raw_len, Ordering::Relaxed);
+                            cw.fetch_add(wire_len, Ordering::Relaxed);
+                        }
                         if write_frame(&mut send, &ack).await.is_err() {
                             break;
                         }
                     }
                     DataMessage::SmallBatch { header, payload } => {
+                        let file_count = header.entries.len() as u64;
+                        let raw_len = header.raw_total_len as u64;
+                        let wire_len = payload.len() as u64;
+                        let is_raw = header.codec == CodecId::Raw;
                         let ack = handle_small_batch(&base, header, payload, &gov).await;
+                        if matches!(ack, DataMessage::Ack { ok: true, .. }) {
+                            st.files_received.fetch_add(file_count, Ordering::Relaxed);
+                            st.raw_bytes_received.fetch_add(raw_len, Ordering::Relaxed);
+                            st.wire_bytes_received.fetch_add(wire_len, Ordering::Relaxed);
+                            if is_raw {
+                                st.raw_frames.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                st.compressed_frames.fetch_add(1, Ordering::Relaxed);
+                            }
+                            cf.fetch_add(file_count, Ordering::Relaxed);
+                            cr.fetch_add(raw_len, Ordering::Relaxed);
+                            cw.fetch_add(wire_len, Ordering::Relaxed);
+                        }
                         if write_frame(&mut send, &ack).await.is_err() {
                             break;
                         }
@@ -226,6 +336,8 @@ async fn handle_connection(
                                 let _ = apply_metadata(&p, mtime_secs, mode);
                             }
                         }
+                        st.files_received.fetch_add(1, Ordering::Relaxed);
+                        cf.fetch_add(1, Ordering::Relaxed);
                         let _ = write_frame(
                             &mut send,
                             &DataMessage::Ack {
@@ -258,6 +370,15 @@ async fn handle_connection(
 
     out_task.abort();
     in_task.abort();
+    tracing::info!(
+        "client disconnected: {} (files={}, skipped={}, raw_bytes={}, wire_bytes={}, elapsed={:.1}s)",
+        peer,
+        conn_files.load(Ordering::Relaxed),
+        conn_skipped.load(Ordering::Relaxed),
+        conn_raw.load(Ordering::Relaxed),
+        conn_wire.load(Ordering::Relaxed),
+        conn_start.elapsed().as_secs_f64(),
+    );
     Ok(())
 }
 

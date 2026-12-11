@@ -86,6 +86,11 @@ fn main() {
         files_per_sec: 342.8,
         raw_bytes_processed: 8_448_000_000,
         wire_bytes_processed: 5_237_760_000,
+        raw_frames: 42,
+        compressed_frames: 318,
+        active_connections: 1,
+        active_transfers: Vec::new(),
+        role: ehc_core::types::NodeRole::Client,
         active_limits: ResourceLimits {
             max_speed_bps: Some(200 * 1024 * 1024),
             max_ram_bytes: 512 * 1024 * 1024,
