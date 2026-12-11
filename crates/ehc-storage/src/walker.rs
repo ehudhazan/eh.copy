@@ -20,6 +20,7 @@ pub fn scan_pair_streaming(
     options: &CopyOptions,
     tx: &mpsc::Sender<FileEntry>,
     discovered_files: &AtomicU64,
+    discovered_folders: &AtomicU64,
     discovered_bytes: &AtomicU64,
     issues: &Mutex<Vec<IssueRecord>>,
     stop_flag: &AtomicBool,
@@ -81,6 +82,7 @@ pub fn scan_pair_streaming(
             if stop_flag.load(Ordering::Relaxed) {
                 return;
             }
+            discovered_folders.fetch_add(1, Ordering::Relaxed);
             let read_dir = match std::fs::read_dir(&cur_src) {
                 Ok(rd) => rd,
                 Err(e) => {

@@ -215,6 +215,7 @@ impl EhcopyClient {
         let src_owned = src.to_path_buf();
         let opts_scan = options.clone();
         let discovered_files = Arc::new(AtomicU64::new(0));
+        let discovered_folders = Arc::new(AtomicU64::new(0));
         let discovered_bytes = Arc::new(AtomicU64::new(0));
         let issues = Arc::new(std::sync::Mutex::new(Vec::new()));
         let stop_scan = Arc::clone(&stop_flag);
@@ -227,6 +228,7 @@ impl EhcopyClient {
                 &opts_scan,
                 &tx,
                 &discovered_files,
+                &discovered_folders,
                 &discovered_bytes,
                 &issues,
                 &stop_scan,

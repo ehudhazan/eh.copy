@@ -74,6 +74,8 @@ fn main() {
         completed_bytes: 8_448_000_000,
         total_files: 12_500,
         completed_files: 8_240,
+        total_folders: 312,
+        completed_folders: 218,
         skipped_unchanged_files: 412,
         current_speed_bps: 184 * 1024 * 1024,
         speed_history_mbps: vec![

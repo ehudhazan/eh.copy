@@ -102,6 +102,26 @@ impl TuiState {
     }
 }
 
+/// Format byte counts cleanly for TUI display (e.g. `8.45 GB`, `512.0 MB`, `42.5 KB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const TB: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= TB {
+        format!("{:.2} TB", b / TB)
+    } else if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
 /// Immediate-mode dashboard renderer (redraws cleanly at any terminal size >= 80x24).
 pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
     let area = frame.area();
@@ -111,10 +131,10 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Top bar
-            Constraint::Length(5), // Sparkline throughput
-            Constraint::Length(5), // Progress & stats
-            Constraint::Length(4), // Resource governor
-            Constraint::Min(4),    // Workers & issues
+            Constraint::Length(4), // Sparkline throughput
+            Constraint::Length(4), // Progress gauge
+            Constraint::Length(3), // Resource governor
+            Constraint::Min(6),    // Totals, Network/Compression, Lanes & Issues
             Constraint::Length(1), // Hotkeys footer
         ])
         .split(area);
@@ -183,26 +203,35 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
         Some(s) => format!("{}s", s),
         None => "--".to_string(),
     };
+    let copied_str = format_bytes(snap.completed_bytes);
+    let total_str = format_bytes(snap.total_bytes);
+    let plus = if snap.scanning { "+" } else { "" };
+
     let gauge_label = if snap.scanning {
         format!(
-            "Streaming... {} / {}+ files | Pair {}/{} | {:.0} f/s | Comp -{:.1}%",
+            "Streaming... {} / {}{} | {}/{}{} files | {}/{}{} dirs | {:.0} f/s",
+            copied_str,
+            total_str,
+            plus,
             snap.completed_files,
             snap.total_files,
-            snap.pair_current,
-            snap.pair_total,
+            plus,
+            snap.completed_folders,
+            snap.total_folders,
+            plus,
             snap.files_per_sec,
-            savings_pct,
         )
     } else {
         format!(
-            "{:.1}% | {} / {} files | Pair {}/{} | {:.0} f/s | Comp -{:.1}% | ETA {}",
+            "{:.1}% | {} / {} | {}/{} files | {}/{} dirs | {:.0} f/s | ETA {}",
             ratio * 100.0,
+            copied_str,
+            total_str,
             snap.completed_files,
             snap.total_files,
-            snap.pair_current,
-            snap.pair_total,
+            snap.completed_folders,
+            snap.total_folders,
             snap.files_per_sec,
-            savings_pct,
             eta_str
         )
     };
@@ -254,23 +283,57 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
         )));
         frame.render_widget(list, chunks[4]);
     } else {
-        let worker_lines = vec![
-            Line::from(format!(
-                "Small-File Lane Workers: {}   |   Large-File Lane Workers: {}   |   Skipped Unchanged: {}",
-                snap.small_lane_workers, snap.large_lane_workers, snap.skipped_unchanged_files
-            )),
-            Line::from(format!(
-                "Issues: RETRY={}  MANUAL={}  SKIPPED={}   {}",
-                snap.issue_counts.retry,
-                snap.issue_counts.manual,
-                snap.issue_counts.skipped,
-                state.status_notice.as_deref().unwrap_or("")
-            )),
-        ];
+        let mut worker_lines = vec![Line::from(format!(
+            "Totals: {} / {}{} copied  |  Folders: {}/{}{}  |  Files: {}/{}{}  |  Pair {}/{}",
+            copied_str,
+            total_str,
+            plus,
+            snap.completed_folders,
+            snap.total_folders,
+            plus,
+            snap.completed_files,
+            snap.total_files,
+            plus,
+            snap.pair_current,
+            snap.pair_total,
+        ))];
+
+        if snap.mode == ehc_core::types::OperatingMode::ClientServer
+            || (snap.wire_bytes_processed > 0
+                && snap.wire_bytes_processed != snap.raw_bytes_processed)
+        {
+            let ratio_x = if snap.wire_bytes_processed > 0 {
+                snap.raw_bytes_processed as f64 / snap.wire_bytes_processed as f64
+            } else {
+                1.0
+            };
+            worker_lines.push(Line::from(Span::styled(
+                format!(
+                    "Network: {} sent over wire  (Raw: {}, Ratio: {:.2}x / -{:.1}% saved)",
+                    format_bytes(snap.wire_bytes_processed),
+                    format_bytes(snap.raw_bytes_processed),
+                    ratio_x,
+                    savings_pct,
+                ),
+                Style::default().fg(Color::Cyan),
+            )));
+        }
+
+        worker_lines.push(Line::from(format!(
+            "Lanes: Small={}  Large={}  |  Skipped/Resumed: {}  |  Issues: RETRY={} MANUAL={} SKIPPED={}  {}",
+            snap.small_lane_workers,
+            snap.large_lane_workers,
+            snap.skipped_unchanged_files,
+            snap.issue_counts.retry,
+            snap.issue_counts.manual,
+            snap.issue_counts.skipped,
+            state.status_notice.as_deref().unwrap_or("")
+        )));
+
         let workers = Paragraph::new(worker_lines).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Active Lanes & Issue Summary"),
+                .title("Transfer Totals, Network & Active Lanes"),
         );
         frame.render_widget(workers, chunks[4]);
     }

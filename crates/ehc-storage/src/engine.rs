@@ -106,10 +106,13 @@ impl StandaloneEngine {
         };
 
         let discovered_files = Arc::new(AtomicU64::new(0));
+        let discovered_folders = Arc::new(AtomicU64::new(0));
         let discovered_bytes = Arc::new(AtomicU64::new(0));
         let scanning = Arc::new(AtomicBool::new(true));
         let completed_bytes = Arc::new(AtomicU64::new(0));
         let completed_files = Arc::new(AtomicU64::new(0));
+        let completed_dirs_set: Arc<Mutex<std::collections::HashSet<PathBuf>>> =
+            Arc::new(Mutex::new(std::collections::HashSet::new()));
         let skipped_unchanged = Arc::new(AtomicU64::new(0));
         let skipped_resumed = Arc::new(AtomicU64::new(0));
         let current_pair = Arc::new(AtomicU64::new(1));
@@ -122,10 +125,12 @@ impl StandaloneEngine {
             let tx = tx.clone();
             let gov = Arc::clone(&self.governor);
             let df = Arc::clone(&discovered_files);
+            let dfold = Arc::clone(&discovered_folders);
             let db = Arc::clone(&discovered_bytes);
             let sc = Arc::clone(&scanning);
             let cb = Arc::clone(&completed_bytes);
             let cf = Arc::clone(&completed_files);
+            let cdirs = Arc::clone(&completed_dirs_set);
             let su = Arc::clone(&skipped_unchanged);
             let sr = Arc::clone(&skipped_resumed);
             let cp = Arc::clone(&current_pair);
@@ -139,10 +144,12 @@ impl StandaloneEngine {
                 while !stop.load(Ordering::Relaxed) {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     let total_files = df.load(Ordering::Relaxed);
+                    let total_folders = dfold.load(Ordering::Relaxed);
                     let total_bytes = db.load(Ordering::Relaxed);
                     let is_scanning = sc.load(Ordering::Relaxed);
                     let now_bytes = cb.load(Ordering::Relaxed);
                     let now_files = cf.load(Ordering::Relaxed);
+                    let now_folders = (cdirs.lock().unwrap().len() as u64).min(total_folders);
                     let dt = prev_ts.elapsed().as_secs_f64().max(0.001);
                     let delta = now_bytes.saturating_sub(prev_bytes);
                     let speed_bps = (delta as f64 / dt) as u64;
@@ -173,6 +180,8 @@ impl StandaloneEngine {
                         completed_bytes: now_bytes,
                         total_files,
                         completed_files: now_files,
+                        total_folders,
+                        completed_folders: now_folders,
                         skipped_unchanged_files: su.load(Ordering::Relaxed)
                             + sr.load(Ordering::Relaxed),
                         current_speed_bps: speed_bps,
@@ -204,6 +213,7 @@ impl StandaloneEngine {
         let pairs_owned = pairs.to_vec();
         let opts_scan = self.options.clone();
         let df_scan = Arc::clone(&discovered_files);
+        let dfold_scan = Arc::clone(&discovered_folders);
         let db_scan = Arc::clone(&discovered_bytes);
         let sc_scan = Arc::clone(&scanning);
         let iss_scan = Arc::clone(&issues_shared);
@@ -221,6 +231,7 @@ impl StandaloneEngine {
                     &opts_scan,
                     &tx,
                     &df_scan,
+                    &dfold_scan,
                     &db_scan,
                     &iss_scan,
                     &stop_scan,
@@ -258,6 +269,7 @@ impl StandaloneEngine {
             let opts = self.options.clone();
             let cb = Arc::clone(&completed_bytes);
             let cf = Arc::clone(&completed_files);
+            let cdirs = Arc::clone(&completed_dirs_set);
             let su = Arc::clone(&skipped_unchanged);
             let cp_pair = Arc::clone(&current_pair);
             let iss = Arc::clone(&issues_shared);
@@ -269,6 +281,9 @@ impl StandaloneEngine {
                 cp_pair.store((entry.pair_index + 1) as u64, Ordering::Relaxed);
                 match copy_one_entry(&entry, &opts, &gov, topology, &stop_w).await {
                     Ok(EntryOutcome::Copied(bytes)) => {
+                        if let Some(parent) = entry.dst_path.parent() {
+                            cdirs.lock().unwrap().insert(parent.to_path_buf());
+                        }
                         let _ = ckpt.mark_completed(
                             &entry.src_path.to_string_lossy(),
                             &entry.dst_path.to_string_lossy(),
@@ -331,6 +346,7 @@ impl StandaloneEngine {
         let files_skipped_unchanged = skipped_unchanged.load(Ordering::Relaxed);
         let files_skipped_resumed = skipped_resumed.load(Ordering::Relaxed);
         let total_files = discovered_files.load(Ordering::Relaxed);
+        let total_folders = discovered_folders.load(Ordering::Relaxed);
         let total_bytes = discovered_bytes.load(Ordering::Relaxed);
 
         if let Some(tx) = &self.telemetry_tx {
@@ -345,6 +361,12 @@ impl StandaloneEngine {
                 completed_bytes: bytes_copied,
                 total_files,
                 completed_files: files_copied,
+                total_folders,
+                completed_folders: if stopped {
+                    (completed_dirs_set.lock().unwrap().len() as u64).min(total_folders)
+                } else {
+                    total_folders
+                },
                 skipped_unchanged_files: files_skipped_unchanged + files_skipped_resumed,
                 current_speed_bps: 0,
                 speed_history_mbps: Vec::new(),
