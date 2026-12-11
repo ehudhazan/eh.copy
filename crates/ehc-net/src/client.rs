@@ -386,8 +386,8 @@ impl EhcopyClient {
             sc_scan.store(false, Ordering::SeqCst);
         });
 
-        const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
-        const MAX_BATCH_FILES: usize = 500;
+        const MAX_BATCH_BYTES: usize = 1024 * 1024;
+        const MAX_BATCH_FILES: usize = 250;
 
         let mut comp_meta: Vec<SmallBatchEntry> = Vec::new();
         let mut comp_raw: Vec<u8> = Vec::new();

@@ -287,8 +287,10 @@ fn spawn_control_loop(
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
-                    stop_flag.store(true, Ordering::SeqCst);
-                    break;
+                    if stop_flag.swap(true, Ordering::SeqCst) {
+                        std::process::exit(130);
+                    }
+                    eprintln!("Stopping cleanly... (press Ctrl+C again to force exit)");
                 }
                 msg = cmd_rx.recv() => {
                     match msg {
@@ -408,8 +410,10 @@ fn spawn_remote_control_loop(
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
-                    stop_flag.store(true, Ordering::SeqCst);
-                    break;
+                    if stop_flag.swap(true, Ordering::SeqCst) {
+                        std::process::exit(130);
+                    }
+                    eprintln!("Stopping cleanly... (press Ctrl+C again to force exit)");
                 }
                 msg = cmd_rx.recv() => {
                     match msg {

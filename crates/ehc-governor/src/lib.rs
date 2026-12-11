@@ -94,14 +94,14 @@ impl ResourceGovernor {
     pub fn target_parallel_lanes(&self, base_min: usize) -> usize {
         let lim = self.active_limits();
         let ram_mb = (lim.max_ram_bytes / (1024 * 1024)).max(16);
-        let ram_lanes = (ram_mb / 64).clamp(2, 32) as f64;
+        let ram_lanes = (ram_mb / 32).clamp(4, 32) as f64;
         let cpu_scale = (lim.max_cpu_percent as f64 / 50.0).clamp(0.5, 2.0);
         let cpu_cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
         let max_cap = (cpu_cores * 4).clamp(8, 32);
         let desired = (ram_lanes * cpu_scale).round() as usize;
-        desired.clamp(base_min.max(2), max_cap)
+        desired.clamp(base_min.max(4), max_cap)
     }
 
     pub fn hard_ceiling(&self) -> ResourceLimits {

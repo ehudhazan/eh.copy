@@ -94,7 +94,7 @@ impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
             max_speed_bps: None,
-            max_ram_bytes: 256 * 1024 * 1024,
+            max_ram_bytes: 512 * 1024 * 1024,
             max_cpu_percent: 80,
         }
     }

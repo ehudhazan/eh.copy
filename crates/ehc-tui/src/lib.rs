@@ -112,6 +112,7 @@ pub struct TuiState {
     pub modal_error: Option<String>,
     pub status_notice: Option<String>,
     pub exit_on_finish: bool,
+    pub ctrl_c_count: u8,
 }
 
 impl Default for TuiState {
@@ -136,6 +137,7 @@ impl TuiState {
             modal_error: None,
             status_notice: None,
             exit_on_finish: false,
+            ctrl_c_count: 0,
         };
         s.load_limits_from_snapshot();
         s
@@ -812,6 +814,7 @@ pub async fn run_tui_loop(
     state.exit_on_finish = exit_on_finish;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
 
+    let mut force_exit = false;
     let res = loop {
         state.snapshot = telemetry_rx.borrow().clone();
         if let Err(e) = terminal.draw(|f| render_dashboard(f, &state)) {
@@ -828,6 +831,9 @@ pub async fn run_tui_loop(
                 if key.kind == KeyEventKind::Press
                     && handle_key_event(key, &mut state, &cmd_tx).await
                 {
+                    if state.ctrl_c_count >= 2 {
+                        force_exit = true;
+                    }
                     break Ok(());
                 }
             }
@@ -849,6 +855,9 @@ pub async fn run_tui_loop(
         Show
     );
     let _ = terminal.backend_mut().flush();
+    if force_exit {
+        std::process::exit(130);
+    }
     res
 }
 
@@ -873,6 +882,20 @@ async fn handle_key_event(
     cmd_tx: &mpsc::Sender<ControlMessage>,
 ) -> bool {
     if state.show_limits_modal {
+        if matches!(key.code, KeyCode::Char('c')) && key.modifiers.contains(KeyModifiers::CONTROL) {
+            state.ctrl_c_count = state.ctrl_c_count.saturating_add(1);
+            state.show_limits_modal = false;
+            if state.exit_on_finish {
+                if state.ctrl_c_count >= 2 {
+                    return true;
+                }
+                let _ = cmd_tx.send(ControlMessage::Shutdown).await;
+                state.status_notice =
+                    Some("Stopping cleanly... (Ctrl+C again to force exit)".to_string());
+                return false;
+            }
+            return true;
+        }
         if state.editing_value {
             match key.code {
                 KeyCode::Esc | KeyCode::Enter => {
@@ -986,9 +1009,14 @@ async fn handle_key_event(
 
     match key.code {
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.ctrl_c_count = state.ctrl_c_count.saturating_add(1);
             if state.exit_on_finish {
+                if state.ctrl_c_count >= 2 {
+                    return true;
+                }
                 let _ = cmd_tx.send(ControlMessage::Shutdown).await;
-                state.status_notice = Some("Stopping cleanly & saving checkpoint...".to_string());
+                state.status_notice =
+                    Some("Stopping cleanly... (Ctrl+C again to force exit)".to_string());
             } else {
                 return true;
             }
