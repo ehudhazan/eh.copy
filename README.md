@@ -8,11 +8,12 @@ A blazing-fast, portable, zero-install file copy tool written in **Rust** for **
 - **Streaming Start-Immediately Engine:** Copying starts within milliseconds without waiting for a full upfront directory scan; a bounded streaming queue automatically throttles folder-listing I/O when copy workers are busy.
 - **Stop-All & Resume-Later (`--resume`):** Persistent ACID checkpoint journal (`<state_dir>/checkpoint.redb`) records completed files so you can stop cleanly at any time (`Ctrl-C` or TUI `[s]`) and resume later without re-copying finished files.
 - **Standalone & Client-Server Modes:** Local topology-aware copying (`copy_file_range` / `fallocate` fast paths, same-disk sequential burst mode) and QUIC + TLS 1.3 Client-Server mode with one-time token pairing and credit-based backpressure.
+- **Dynamic Parallel Lanes:** Both QUIC Client-Server (multiplexed bidirectional streams) and Standalone local copies dynamically scale parallel in-flight lanes (`2`–`32`) from your live RAM & CPU limits — raising limits in `[l]` immediately unlocks more concurrent transfers.
 - **3-Tier Smart Compression:** Extension fast-path, magic-byte sniffing, and adaptive first-chunk trial. Originally compressed files (`.zip`, `.zst`, `.gz`, `.jpg`, `.mp4`, etc.) are sent `RAW` untouched; compressible small files pack into Zstd micro-batches and large files stream with LZ4/Zstd chunks.
 - **Unified Resource Governors & Schedules:** Deterministic RAM Buffer Slab Pool, async Token-Bucket bandwidth cap, bounded `rayon` CPU governor, automatic Linux cgroup v2 ceilings, and dual-clock daily/overnight time-window schedules (`ehcopy.toml`).
 - **Windows-Safe Batch Lists (`--batch`):** Ingest hundreds or thousands of `SRC TRG` pairs (files, folders, UNC paths, or `ehcopy://` targets) without POSIX backslash corruption.
 - **Resilient Issue Manifests (`--manifest`):** Never halts on locked/conflicting files — writes a plain-text TSV manifest that you can edit and re-run cleanly.
-- **Live Attachable TUI & Headless JSON:** Immediate-mode `ratatui` dashboard with `attach` / detach over local IPC (Unix socket / Windows Named Pipe), plus `--json` NDJSON streaming for automation.
+- **Live Attachable TUI, Progress Logs & Headless JSON:** Immediate-mode `ratatui` dashboard with `SERVER`/`CLIENT`/`LOCAL` role badges, full-width throughput sparkline with peak MB/s, live Active Transfers (lane, codec, savings), all active copy settings (`SYNC`, `VERIFY`, `PRESERVE-META`, `RESUME`, `LINKS`, `Max Lanes`, `Chunk`), `attach` / detach over local IPC, 1 Hz plain-text progress logs (`--no-tui` / non-TTY), and `--json` NDJSON streaming.
 
 ---
 
@@ -45,8 +46,13 @@ RUSTFLAGS="-C target-feature=+crt-static" \
 # Windows x64 binary (on Windows with MSVC)
 cargo build --release --target x86_64-pc-windows-msvc -p ehc-cli
 
-# Minimal distroless Docker image (~8.8 MB)
-docker build -t ehcopy:latest .
+# Or cross-compile Windows x64 from Linux using Docker (messense/cargo-xwin)
+docker run --rm -v "$(pwd):/io" -w /io messense/cargo-xwin:latest \
+  cargo xwin build --release --target x86_64-pc-windows-msvc -p ehc-cli
+
+# Minimal distroless Docker image (~8.8 MB), tagged with :latest and :yyyy.MM.dd.<commits_today>
+./scripts/build-docker.sh          # build locally
+./scripts/build-docker.sh --push   # build and push both tags to Docker Hub
 ```
 
 ---
@@ -261,16 +267,24 @@ max_cpu_percent = 95
 
 ---
 
-## Live TUI Hotkeys
+## Live TUI Dashboard & Hotkeys
+
+The TUI displays:
+- **Status bar:** Role badge (`SERVER` / `CLIENT` / `LOCAL`), active connections/scanning/paused state, dual live clocks (`SRC` & `DST`), and active schedule profile.
+- **Throughput chart:** Full-width left-aligned sparkline with current and peak MB/s.
+- **Progress bar:** Real synced totals (`copied / total`, files, folders, files/s, ETA) on both client and server.
+- **Resource Governor & Settings:** Speed/RAM/CPU caps, live `Max Lanes`, and color-coded badges for `[SYNC]`, `[VERIFY]`, `[PRESERVE-META]`, `[RESUME]`, `[LINKS]` (`FOLLOW`/`SKIP`), and `Chunk` size.
+- **Transfer Totals & Compression:** Wire vs Raw bytes, compression ratio & % saved, compressed/raw frame counts, active `Small`/`Large` lane workers, and issue counters.
+- **Active Transfers:** Live parallel files & micro-batches in flight with lane (`[LARGE]`/`[BATCH]`/`[SMALL]`), codec (`[LZ4]`/`[ZSTD]`/`[RAW]`), per-item progress %, and compression savings.
 
 | Key | Action |
 |---|---|
 | `p` | Pause / Resume transfer |
-| `l` | Open Live Resource Limits editor modal (Speed / RAM / CPU) |
+| `l` | Open Live Resource Limits editor (`↑`/`↓` row, `←`/`→` unit/step, `Enter`/`0-9` edit value, `Esc` exit field edit, `a` apply) |
 | `r` | Trigger retry queue for `RETRY` issues |
 | `e` | Toggle Issues detail pane |
-| `s` | Stop cleanly & save `checkpoint.redb` for `--resume` later |
-| `q` | Detach / Quit TUI |
+| `s` / `Ctrl+C` | Stop cleanly & save `checkpoint.redb` for `--resume` later (`Ctrl+C` detaches in `attach` mode) |
+| `q` | On `attach`: detach & clear screen; on foreground `copy`/`run`: switch to live 1 Hz progress log mode |
 
 ---
 
@@ -282,12 +296,17 @@ Pre-built image on Docker Hub: **`ehudhazan/ehcopy:latest`**
 
 ### Pull or Build the Image
 
+Images are tagged with both `:latest` and a date+commit version `:yyyy.MM.dd.<commits_today>` (e.g. `ehudhazan/ehcopy:2026.12.11.5`):
+
 ```bash
 # Pull pre-built image from Docker Hub
 docker pull ehudhazan/ehcopy:latest
 
-# Or build locally
-docker build -t ehudhazan/ehcopy:latest .
+# Or build locally with both :latest and :yyyy.MM.dd.<commits_today> tags
+./scripts/build-docker.sh
+
+# Build and push both tags to Docker Hub
+./scripts/build-docker.sh --push
 ```
 
 ### Common Docker Flags Explained
