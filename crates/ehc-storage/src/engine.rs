@@ -340,10 +340,19 @@ impl StandaloneEngine {
                         });
                     }
                 }
-                let res = copy_one_entry(&entry, &opts, &gov, topology, &stop_w).await;
+                let res = copy_one_entry(
+                    &entry,
+                    &opts,
+                    &gov,
+                    topology,
+                    &stop_w,
+                    &cb,
+                    &act_tr,
+                )
+                .await;
                 act_tr.lock().unwrap().retain(|t| t.path != rel_key);
                 match res {
-                    Ok(EntryOutcome::Copied(bytes)) => {
+                    Ok(EntryOutcome::Copied(_bytes)) => {
                         if let Some(parent) = entry.dst_path.parent() {
                             cdirs.lock().unwrap().insert(parent.to_path_buf());
                         }
@@ -353,7 +362,6 @@ impl StandaloneEngine {
                             entry.size,
                             entry.mtime_secs,
                         );
-                        cb.fetch_add(bytes, Ordering::Relaxed);
                         cf.fetch_add(1, Ordering::Relaxed);
                     }
                     Ok(EntryOutcome::SkippedUnchanged(bytes)) => {
@@ -479,12 +487,15 @@ enum EntryOutcome {
     Stopped,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn copy_one_entry(
     entry: &FileEntry,
     options: &CopyOptions,
     governor: &Arc<ResourceGovernor>,
     topology: StorageTopology,
     stop_flag: &AtomicBool,
+    completed_bytes: &AtomicU64,
+    active_transfers: &Mutex<Vec<ActiveTransfer>>,
 ) -> Result<EntryOutcome, IssueRecord> {
     if stop_flag.load(Ordering::Relaxed) {
         return Ok(EntryOutcome::Stopped);
@@ -556,6 +567,15 @@ async fn copy_one_entry(
         .flatten();
 
         if let Some(Ok(copied)) = fast_res {
+            completed_bytes.fetch_add(copied, Ordering::Relaxed);
+            if let Some(tr) = active_transfers
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t.path == entry.rel_path)
+            {
+                tr.completed_bytes = copied;
+            }
             if options.preserve_meta {
                 let _ = apply_metadata(&entry.dst_path, entry.mtime_secs, entry.mode);
             }
@@ -664,6 +684,15 @@ async fn copy_one_entry(
         governor.bandwidth.acquire(n as u64).await;
         offset += n as u64;
         copied_total += n as u64;
+        completed_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        if let Some(tr) = active_transfers
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|t| t.path == entry.rel_path)
+        {
+            tr.completed_bytes = offset;
+        }
     }
 
     drop(slab);
