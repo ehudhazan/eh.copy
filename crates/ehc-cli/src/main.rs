@@ -382,6 +382,22 @@ fn spawn_progress_printer(
     })
 }
 
+fn spawn_tui_with_log_fallback(
+    tel_rx: watch::Receiver<TelemetrySnapshot>,
+    cmd_tx: mpsc::Sender<ControlMessage>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let _ = run_tui_loop(tel_rx.clone(), cmd_tx, true).await;
+        if !tel_rx.borrow().finished {
+            println!(
+                "Switched to log mode (transfer still running — press Ctrl+C to stop cleanly)."
+            );
+            let _ = std::io::stdout().flush();
+            let _ = spawn_progress_printer(tel_rx).await;
+        }
+    })
+}
+
 fn spawn_remote_control_loop(
     gov: Arc<ResourceGovernor>,
     client: Arc<EhcopyClient>,
@@ -521,11 +537,7 @@ async fn main() -> Result<()> {
                     None
                 };
                 let tui_task = if use_tui {
-                    let rx = tel_rx.clone();
-                    let tx = cmd_tx.clone();
-                    Some(tokio::spawn(async move {
-                        let _ = run_tui_loop(rx, tx, true).await;
-                    }))
+                    Some(spawn_tui_with_log_fallback(tel_rx.clone(), cmd_tx.clone()))
                 } else {
                     None
                 };
@@ -595,11 +607,7 @@ async fn main() -> Result<()> {
                 None
             };
             let tui_task = if use_tui {
-                let rx = tel_rx.clone();
-                let tx = cmd_tx.clone();
-                Some(tokio::spawn(async move {
-                    let _ = run_tui_loop(rx, tx, true).await;
-                }))
+                Some(spawn_tui_with_log_fallback(tel_rx.clone(), cmd_tx.clone()))
             } else {
                 None
             };
@@ -949,11 +957,7 @@ async fn main() -> Result<()> {
                     None
                 };
                 let tui_task = if use_tui {
-                    let rx = tel_rx.clone();
-                    let tx = cmd_tx.clone();
-                    Some(tokio::spawn(async move {
-                        let _ = run_tui_loop(rx, tx, true).await;
-                    }))
+                    Some(spawn_tui_with_log_fallback(tel_rx.clone(), cmd_tx.clone()))
                 } else {
                     None
                 };

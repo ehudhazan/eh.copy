@@ -1,7 +1,7 @@
 //! Immediate-mode `ratatui` + `crossterm` pure ANSI/VT100 TUI dashboard for eh.Copy.
 
 use crossterm::cursor::{MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEvent};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear as TermClear, ClearType, EnterAlternateScreen,
@@ -111,6 +111,7 @@ pub struct TuiState {
     pub cpu_value: String,
     pub modal_error: Option<String>,
     pub status_notice: Option<String>,
+    pub exit_on_finish: bool,
 }
 
 impl Default for TuiState {
@@ -134,6 +135,7 @@ impl TuiState {
             cpu_value: "80".to_string(),
             modal_error: None,
             status_notice: None,
+            exit_on_finish: false,
         };
         s.load_limits_from_snapshot();
         s
@@ -597,9 +599,15 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
     }
 
     // 7. Hotkeys Footer
-    let footer = Paragraph::new(
-        " [p] Pause  [l] Limits  [r] Retry  [e] Issues  [s] Stop & Save  [q] Detach",
-    )
+    let quit_label = if state.exit_on_finish {
+        "[q] Log Mode"
+    } else {
+        "[q] Detach"
+    };
+    let footer = Paragraph::new(format!(
+        " [p] Pause  [l] Limits  [r] Retry  [e] Issues  [s] Stop & Save  {}",
+        quit_label
+    ))
     .style(Style::default().fg(Color::Yellow));
     frame.render_widget(footer, chunks[6]);
 
@@ -761,6 +769,7 @@ pub async fn run_tui_loop(
     let mut terminal = Terminal::new(backend)?;
 
     let mut state = TuiState::from_snapshot(telemetry_rx.borrow().clone());
+    state.exit_on_finish = exit_on_finish;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
 
     let res = loop {
@@ -934,6 +943,14 @@ async fn handle_key_event(
     }
 
     match key.code {
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if state.exit_on_finish {
+                let _ = cmd_tx.send(ControlMessage::Shutdown).await;
+                state.status_notice = Some("Stopping cleanly & saving checkpoint...".to_string());
+            } else {
+                return true;
+            }
+        }
         KeyCode::Char('q') => return true,
         KeyCode::Char('s') => {
             let _ = cmd_tx.send(ControlMessage::Shutdown).await;
