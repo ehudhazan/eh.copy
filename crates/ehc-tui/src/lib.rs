@@ -1,7 +1,7 @@
 //! Immediate-mode `ratatui` + `crossterm` pure ANSI/VT100 TUI dashboard for eh.Copy.
 
 use crossterm::cursor::{MoveTo, Show};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear as TermClear, ClearType, EnterAlternateScreen,
@@ -825,7 +825,9 @@ pub async fn run_tui_loop(
         // Poll crossterm events without blocking Tokio runtime
         if event::poll(Duration::from_millis(20))? {
             if let Event::Key(key) = event::read()? {
-                if handle_key_event(key, &mut state, &cmd_tx).await {
+                if key.kind == KeyEventKind::Press
+                    && handle_key_event(key, &mut state, &cmd_tx).await
+                {
                     break Ok(());
                 }
             }
