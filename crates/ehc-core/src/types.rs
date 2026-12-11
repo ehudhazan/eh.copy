@@ -54,6 +54,8 @@ pub struct CopyOptions {
     pub verify: bool,
     pub preserve_meta: bool,
     pub dereference_links: bool,
+    /// Resume from a previous stopped session using `<state_dir>/checkpoint.redb`.
+    pub resume: bool,
     /// Files smaller than this threshold go to the Small-File Lane (default 256 KiB).
     pub small_file_threshold: u64,
     /// Large-file chunk size in bytes (default 2 MiB).
@@ -69,6 +71,7 @@ impl Default for CopyOptions {
             verify: false,
             preserve_meta: false,
             dereference_links: false,
+            resume: false,
             small_file_threshold: 256 * 1024,
             chunk_size: 2 * 1024 * 1024,
             spill_threshold: 100_000,
@@ -183,6 +186,7 @@ pub struct TelemetrySnapshot {
     pub large_lane_workers: u32,
     pub pair_current: u64,
     pub pair_total: u64,
+    pub scanning: bool,
     pub paused: bool,
     pub finished: bool,
     pub eta_secs: Option<u64>,
@@ -215,6 +219,7 @@ impl Default for TelemetrySnapshot {
             large_lane_workers: 0,
             pair_current: 1,
             pair_total: 1,
+            scanning: false,
             paused: false,
             finished: false,
             eta_secs: None,

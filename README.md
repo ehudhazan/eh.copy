@@ -5,6 +5,8 @@ A blazing-fast, portable, zero-install file copy tool written in **Rust** for **
 ## Features
 
 - **Zero-Install Portability:** Single static binary with zero runtime dependencies (no OpenSSL, no `glibc`, no `ncurses`, no SQLite C libs).
+- **Streaming Start-Immediately Engine:** Copying starts within milliseconds without waiting for a full upfront directory scan; a bounded streaming queue automatically throttles folder-listing I/O when copy workers are busy.
+- **Stop-All & Resume-Later (`--resume`):** Persistent ACID checkpoint journal (`<state_dir>/checkpoint.redb`) records completed files so you can stop cleanly at any time (`Ctrl-C` or TUI `[s]`) and resume later without re-copying finished files.
 - **Standalone & Client-Server Modes:** Local topology-aware copying (`copy_file_range` / `fallocate` fast paths, same-disk sequential burst mode) and QUIC + TLS 1.3 Client-Server mode with one-time token pairing and credit-based backpressure.
 - **3-Tier Smart Compression:** Extension fast-path, magic-byte sniffing, and adaptive first-chunk trial. Originally compressed files (`.zip`, `.zst`, `.gz`, `.jpg`, `.mp4`, etc.) are sent `RAW` untouched; compressible small files pack into Zstd micro-batches and large files stream with LZ4/Zstd chunks.
 - **Unified Resource Governors & Schedules:** Deterministic RAM Buffer Slab Pool, async Token-Bucket bandwidth cap, bounded `rayon` CPU governor, automatic Linux cgroup v2 ceilings, and dual-clock daily/overnight time-window schedules (`ehcopy.toml`).
@@ -18,6 +20,9 @@ A blazing-fast, portable, zero-install file copy tool written in **Rust** for **
 
 ### Main Dashboard (Dual Clocks, Throughput Sparkline, Progress & Resource Governor)
 ![eh.Copy Live TUI Dashboard](docs/screenshots/tui-dashboard.png)
+
+### Streaming Start-Immediately Mode (Copying While Background Scanner Runs)
+![eh.Copy Streaming Dashboard](docs/screenshots/tui-streaming.png)
 
 ### Live Resource Limits Editor (`[l]` Hotkey)
 ![eh.Copy Live Limits Modal](docs/screenshots/tui-limits-modal.png)
@@ -85,6 +90,7 @@ Usage: ehcopy copy [OPTIONS] <SRC> <DST>
 | `--verify` | `false` | Verify every copied file/chunk end-to-end with BLAKE3 checksums |
 | `--preserve-meta` | `false` | Preserve file modification times (mtime) and permissions |
 | `--dereference-links` | `false` | Follow symlinks instead of recording them as `SKIPPED` |
+| `--resume` | `false` | Resume a previously stopped session from `<state_dir>/checkpoint.redb` |
 | `--token <PSK>` | — | Pairing token required for `ehcopy://` remote targets |
 | `--max-speed <RATE>` | config / unlimited | Throughput cap (e.g., `50MB/s`, `200MB/s`, `unlimited`) |
 | `--max-ram <SIZE>` | config / `256MB` | Hard RAM cap for the Buffer Slab Pool (e.g., `256MB`, `512M`, `1GB`) |
@@ -104,6 +110,9 @@ ehcopy copy /data/src /mnt/backup/dst --max-speed 100MB/s --max-ram 256MB --max-
 
 # Client-to-server copy over QUIC + TLS 1.3
 ehcopy copy /data/src ehcopy://10.0.0.5:9000/backup/app --token EHC-A1B2-C3D4-E5F6
+
+# Stop cleanly anytime (Ctrl-C or TUI [s]) and resume later from the checkpoint
+ehcopy copy /data/src /mnt/backup/dst --resume --state /var/tmp/ehcopy-state
 
 # Headless automation with NDJSON output
 ehcopy copy /data/src /mnt/backup/dst --json --state /var/tmp/ehcopy-state
@@ -160,6 +169,7 @@ Usage: ehcopy run [OPTIONS] <--batch <FILE> | --manifest <FILE>>
 | `--verify` | `false` | End-to-end BLAKE3 verification |
 | `--preserve-meta` | `false` | Preserve mtime and permissions |
 | `--dereference-links` | `false` | Follow symlinks |
+| `--resume` | `false` | Resume a previously stopped batch/manifest session from `<state_dir>/checkpoint.redb` |
 | `--max-speed <RATE>` | config / unlimited | Maximum throughput cap |
 | `--max-ram <SIZE>` | config / `256MB` | Hard RAM slab pool cap |
 | `--max-cpu <PERCENT>` | config / `80` | Hard CPU utilization cap |
@@ -259,6 +269,7 @@ max_cpu_percent = 95
 | `l` | Open Live Resource Limits editor modal (Speed / RAM / CPU) |
 | `r` | Trigger retry queue for `RETRY` issues |
 | `e` | Toggle Issues detail pane |
+| `s` | Stop cleanly & save `checkpoint.redb` for `--resume` later |
 | `q` | Detach / Quit TUI |
 
 ---

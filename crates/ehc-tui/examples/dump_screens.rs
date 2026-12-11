@@ -95,6 +95,7 @@ fn main() {
         large_lane_workers: 4,
         pair_current: 14,
         pair_total: 250,
+        scanning: false,
         paused: false,
         finished: false,
         eta_secs: Some(23),
@@ -133,6 +134,11 @@ fn main() {
 
     let state_main = TuiState::from_snapshot(snap.clone());
     dump_state("tui-dashboard", &state_main, 108, 25);
+
+    let mut snap_streaming = snap.clone();
+    snap_streaming.scanning = true;
+    let state_streaming = TuiState::from_snapshot(snap_streaming);
+    dump_state("tui-streaming", &state_streaming, 108, 25);
 
     let mut state_modal = TuiState::from_snapshot(snap.clone());
     state_modal.open_limits_modal();

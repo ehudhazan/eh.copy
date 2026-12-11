@@ -120,7 +120,13 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
         .split(area);
 
     // 1. Top Bar: Mode | Dual Clocks | Active Schedule
-    let pause_badge = if snap.paused { " [PAUSED]" } else { "" };
+    let mut badges = String::new();
+    if snap.scanning {
+        badges.push_str(" [SCANNING]");
+    }
+    if snap.paused {
+        badges.push_str(" [PAUSED]");
+    }
     let header_line = Line::from(vec![
         Span::styled(
             " eh.Copy ",
@@ -132,7 +138,7 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
         Span::raw(format!(
             " | Mode: {}{} | SRC {} | DST {} | Profile: {}",
             snap.mode.as_str(),
-            pause_badge,
+            badges,
             snap.source_clock.format_hhmm_offset(),
             snap.target_clock.format_hhmm_offset(),
             snap.active_schedule,
@@ -177,17 +183,29 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
         Some(s) => format!("{}s", s),
         None => "--".to_string(),
     };
-    let gauge_label = format!(
-        "{:.1}% | {} / {} files | Pair {}/{} | {:.0} f/s | Comp -{:.1}% | ETA {}",
-        ratio * 100.0,
-        snap.completed_files,
-        snap.total_files,
-        snap.pair_current,
-        snap.pair_total,
-        snap.files_per_sec,
-        savings_pct,
-        eta_str
-    );
+    let gauge_label = if snap.scanning {
+        format!(
+            "Streaming... {} / {}+ files | Pair {}/{} | {:.0} f/s | Comp -{:.1}%",
+            snap.completed_files,
+            snap.total_files,
+            snap.pair_current,
+            snap.pair_total,
+            snap.files_per_sec,
+            savings_pct,
+        )
+    } else {
+        format!(
+            "{:.1}% | {} / {} files | Pair {}/{} | {:.0} f/s | Comp -{:.1}% | ETA {}",
+            ratio * 100.0,
+            snap.completed_files,
+            snap.total_files,
+            snap.pair_current,
+            snap.pair_total,
+            snap.files_per_sec,
+            savings_pct,
+            eta_str
+        )
+    };
     let gauge = Gauge::default()
         .block(Block::default().borders(Borders::ALL).title("Progress"))
         .gauge_style(Style::default().fg(Color::Cyan))
@@ -259,7 +277,7 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
 
     // 6. Hotkeys Footer
     let footer = Paragraph::new(
-        " [p] Pause/Resume   [l] Edit Limits   [r] Retry Queue   [e] Toggle Issues   [q] Detach/Quit",
+        " [p] Pause  [l] Limits  [r] Retry  [e] Issues  [s] Stop & Save  [q] Detach",
     )
     .style(Style::default().fg(Color::Yellow));
     frame.render_widget(footer, chunks[5]);
@@ -404,6 +422,10 @@ async fn handle_key_event(
 
     match key.code {
         KeyCode::Char('q') => return true,
+        KeyCode::Char('s') => {
+            let _ = cmd_tx.send(ControlMessage::Shutdown).await;
+            state.status_notice = Some("Stopping cleanly & saving checkpoint...".to_string());
+        }
         KeyCode::Char('p') => {
             let msg = if state.snapshot.paused {
                 ControlMessage::Resume

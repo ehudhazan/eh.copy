@@ -1,9 +1,10 @@
+use crate::checkpoint::CheckpointJournal;
 use crate::fastpath::{
     apply_metadata, preallocate_file, read_meta_mtime_mode, try_copy_file_range,
 };
-use crate::index::{FileEntry, ScanIndex};
+use crate::index::FileEntry;
 use crate::topology::{probe_topology, StorageTopology};
-use crate::walker::{io_error_to_issue, scan_pair};
+use crate::walker::{io_error_to_issue, scan_pair_streaming};
 use crate::StorageError;
 use chrono::Local;
 use ehc_core::batch::BatchPair;
@@ -15,19 +16,24 @@ use ehc_governor::ResourceGovernor;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
+
+/// Bounded streaming queue size so the background scanner pauses automatically
+/// when copy workers are busy, avoiding upfront metadata/listing I/O storms.
+const STREAM_QUEUE_CAPACITY: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct CopyReport {
     pub files_copied: u64,
     pub files_skipped_unchanged: u64,
+    pub files_skipped_resumed: u64,
     pub bytes_copied: u64,
     pub issues: Vec<IssueRecord>,
     pub manifest_path: Option<PathBuf>,
-    pub spilled_to_redb: bool,
+    pub stopped: bool,
 }
 
 pub struct StandaloneEngine {
@@ -35,6 +41,7 @@ pub struct StandaloneEngine {
     options: CopyOptions,
     state_dir: PathBuf,
     telemetry_tx: Option<watch::Sender<TelemetrySnapshot>>,
+    stop_flag: Arc<AtomicBool>,
 }
 
 impl StandaloneEngine {
@@ -49,7 +56,17 @@ impl StandaloneEngine {
             options,
             state_dir,
             telemetry_tx,
+            stop_flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn with_stop_flag(mut self, stop_flag: Arc<AtomicBool>) -> Self {
+        self.stop_flag = stop_flag;
+        self
+    }
+
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop_flag)
     }
 
     pub async fn copy_single(&self, src: &Path, dst: &Path) -> Result<CopyReport, StorageError> {
@@ -62,6 +79,9 @@ impl StandaloneEngine {
             .await
     }
 
+    /// Execute copy pairs using a **streaming start-immediately pipeline**:
+    /// a background scanner pushes discovered files into a bounded queue while copy workers
+    /// start immediately and persist progress into `<state_dir>/checkpoint.redb` for `--resume`.
     pub async fn run_pairs(
         &self,
         mode: OperatingMode,
@@ -69,25 +89,11 @@ impl StandaloneEngine {
         initial_issues: Vec<IssueRecord>,
     ) -> Result<CopyReport, StorageError> {
         std::fs::create_dir_all(&self.state_dir)?;
-        let mut index = ScanIndex::new(&self.state_dir, self.options.spill_threshold);
-        let mut scan_issues = initial_issues;
+        let checkpoint = Arc::new(CheckpointJournal::open(
+            &self.state_dir,
+            self.options.resume,
+        )?);
 
-        for (pair_idx, pair) in pairs.iter().enumerate() {
-            scan_pair(
-                pair_idx,
-                Path::new(&pair.src),
-                Path::new(&pair.dst),
-                &self.options,
-                &mut index,
-                &mut scan_issues,
-            )?;
-        }
-
-        let total_files = index.len();
-        let total_bytes = index.total_bytes();
-        let spilled_to_redb = index.is_spilled();
-
-        // Probe topology on first pair (default CrossDriveLocal if empty)
         let topology = pairs
             .first()
             .map(|p| probe_topology(Path::new(&p.src), Path::new(&p.dst)))
@@ -99,21 +105,29 @@ impl StandaloneEngine {
             StorageTopology::NetworkShareUnc => 8,
         };
 
+        let discovered_files = Arc::new(AtomicU64::new(0));
+        let discovered_bytes = Arc::new(AtomicU64::new(0));
+        let scanning = Arc::new(AtomicBool::new(true));
         let completed_bytes = Arc::new(AtomicU64::new(0));
         let completed_files = Arc::new(AtomicU64::new(0));
         let skipped_unchanged = Arc::new(AtomicU64::new(0));
+        let skipped_resumed = Arc::new(AtomicU64::new(0));
         let current_pair = Arc::new(AtomicU64::new(1));
-        let issues_shared = Arc::new(Mutex::new(scan_issues));
+        let issues_shared = Arc::new(Mutex::new(initial_issues));
         let start_time = Instant::now();
 
         // Spawn 4 Hz telemetry publisher if a watch sender was provided
-        let telemetry_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let telemetry_stop = Arc::new(AtomicBool::new(false));
         let telemetry_handle = self.telemetry_tx.as_ref().map(|tx| {
             let tx = tx.clone();
             let gov = Arc::clone(&self.governor);
+            let df = Arc::clone(&discovered_files);
+            let db = Arc::clone(&discovered_bytes);
+            let sc = Arc::clone(&scanning);
             let cb = Arc::clone(&completed_bytes);
             let cf = Arc::clone(&completed_files);
             let su = Arc::clone(&skipped_unchanged);
+            let sr = Arc::clone(&skipped_resumed);
             let cp = Arc::clone(&current_pair);
             let iss = Arc::clone(&issues_shared);
             let stop = Arc::clone(&telemetry_stop);
@@ -124,6 +138,9 @@ impl StandaloneEngine {
                 let mut history = Vec::with_capacity(60);
                 while !stop.load(Ordering::Relaxed) {
                     tokio::time::sleep(Duration::from_millis(250)).await;
+                    let total_files = df.load(Ordering::Relaxed);
+                    let total_bytes = db.load(Ordering::Relaxed);
+                    let is_scanning = sc.load(Ordering::Relaxed);
                     let now_bytes = cb.load(Ordering::Relaxed);
                     let now_files = cf.load(Ordering::Relaxed);
                     let dt = prev_ts.elapsed().as_secs_f64().max(0.001);
@@ -139,7 +156,7 @@ impl StandaloneEngine {
 
                     let elapsed = start_time.elapsed().as_secs_f64().max(0.001);
                     let files_per_sec = now_files as f64 / elapsed;
-                    let eta_secs = if speed_bps > 0 && total_bytes > now_bytes {
+                    let eta_secs = if !is_scanning && speed_bps > 0 && total_bytes > now_bytes {
                         Some((total_bytes - now_bytes) / speed_bps)
                     } else {
                         None
@@ -156,7 +173,8 @@ impl StandaloneEngine {
                         completed_bytes: now_bytes,
                         total_files,
                         completed_files: now_files,
-                        skipped_unchanged_files: su.load(Ordering::Relaxed),
+                        skipped_unchanged_files: su.load(Ordering::Relaxed)
+                            + sr.load(Ordering::Relaxed),
                         current_speed_bps: speed_bps,
                         speed_history_mbps: history.clone(),
                         files_per_sec,
@@ -169,6 +187,7 @@ impl StandaloneEngine {
                         large_lane_workers: (worker_concurrency / 2).max(1) as u32,
                         pair_current: cp.load(Ordering::Relaxed),
                         pair_total,
+                        scanning: is_scanning,
                         paused: gov.is_paused(),
                         finished: false,
                         eta_secs,
@@ -180,56 +199,122 @@ impl StandaloneEngine {
             })
         });
 
+        // Bounded streaming channel: scanner starts pushing immediately and pauses if workers fall behind
+        let (tx, mut rx) = mpsc::channel::<FileEntry>(STREAM_QUEUE_CAPACITY);
+        let pairs_owned = pairs.to_vec();
+        let opts_scan = self.options.clone();
+        let df_scan = Arc::clone(&discovered_files);
+        let db_scan = Arc::clone(&discovered_bytes);
+        let sc_scan = Arc::clone(&scanning);
+        let iss_scan = Arc::clone(&issues_shared);
+        let stop_scan = Arc::clone(&self.stop_flag);
+
+        let scanner_handle = tokio::task::spawn_blocking(move || {
+            for (pair_idx, pair) in pairs_owned.iter().enumerate() {
+                if stop_scan.load(Ordering::Relaxed) {
+                    break;
+                }
+                scan_pair_streaming(
+                    pair_idx,
+                    Path::new(&pair.src),
+                    Path::new(&pair.dst),
+                    &opts_scan,
+                    &tx,
+                    &df_scan,
+                    &db_scan,
+                    &iss_scan,
+                    &stop_scan,
+                );
+            }
+            sc_scan.store(false, Ordering::SeqCst);
+        });
+
         let sem = Arc::new(Semaphore::new(worker_concurrency));
-        let mut cursor = 0u64;
-        const PAGE_SIZE: u64 = 1024;
+        let mut active_handles = Vec::new();
 
-        while cursor < total_files {
-            let entries = index.read_range(cursor, PAGE_SIZE)?;
-            cursor += entries.len() as u64;
-
-            let mut handles = Vec::with_capacity(entries.len());
-            for entry in entries {
-                self.governor.wait_if_paused().await;
-                let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
-                let gov = Arc::clone(&self.governor);
-                let opts = self.options.clone();
-                let cb = Arc::clone(&completed_bytes);
-                let cf = Arc::clone(&completed_files);
-                let su = Arc::clone(&skipped_unchanged);
-                let cp = Arc::clone(&current_pair);
-                let iss = Arc::clone(&issues_shared);
-
-                handles.push(tokio::spawn(async move {
-                    let _permit = permit;
-                    cp.store((entry.pair_index + 1) as u64, Ordering::Relaxed);
-                    match copy_one_entry(&entry, &opts, &gov, topology).await {
-                        Ok(EntryOutcome::Copied(bytes)) => {
-                            cb.fetch_add(bytes, Ordering::Relaxed);
-                            cf.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Ok(EntryOutcome::SkippedUnchanged(bytes)) => {
-                            cb.fetch_add(bytes, Ordering::Relaxed);
-                            cf.fetch_add(1, Ordering::Relaxed);
-                            su.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(issue) => {
-                            iss.lock().unwrap().push(issue);
-                        }
-                    }
-                }));
+        while let Some(entry) = rx.recv().await {
+            if self.stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            self.governor.wait_if_paused().await;
+            if self.stop_flag.load(Ordering::Relaxed) {
+                break;
             }
 
-            for h in handles {
-                let _ = h.await;
+            // --resume: check persistent redb checkpoint journal before copying
+            if self.options.resume {
+                let src_s = entry.src_path.to_string_lossy();
+                let dst_s = entry.dst_path.to_string_lossy();
+                if checkpoint.is_completed(&src_s, &dst_s, entry.size, entry.mtime_secs) {
+                    completed_bytes.fetch_add(entry.size, Ordering::Relaxed);
+                    completed_files.fetch_add(1, Ordering::Relaxed);
+                    skipped_resumed.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+            }
+
+            let permit = Arc::clone(&sem).acquire_owned().await.unwrap();
+            let gov = Arc::clone(&self.governor);
+            let opts = self.options.clone();
+            let cb = Arc::clone(&completed_bytes);
+            let cf = Arc::clone(&completed_files);
+            let su = Arc::clone(&skipped_unchanged);
+            let cp_pair = Arc::clone(&current_pair);
+            let iss = Arc::clone(&issues_shared);
+            let ckpt = Arc::clone(&checkpoint);
+            let stop_w = Arc::clone(&self.stop_flag);
+
+            active_handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                cp_pair.store((entry.pair_index + 1) as u64, Ordering::Relaxed);
+                match copy_one_entry(&entry, &opts, &gov, topology, &stop_w).await {
+                    Ok(EntryOutcome::Copied(bytes)) => {
+                        let _ = ckpt.mark_completed(
+                            &entry.src_path.to_string_lossy(),
+                            &entry.dst_path.to_string_lossy(),
+                            entry.size,
+                            entry.mtime_secs,
+                        );
+                        cb.fetch_add(bytes, Ordering::Relaxed);
+                        cf.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(EntryOutcome::SkippedUnchanged(bytes)) => {
+                        let _ = ckpt.mark_completed(
+                            &entry.src_path.to_string_lossy(),
+                            &entry.dst_path.to_string_lossy(),
+                            entry.size,
+                            entry.mtime_secs,
+                        );
+                        cb.fetch_add(bytes, Ordering::Relaxed);
+                        cf.fetch_add(1, Ordering::Relaxed);
+                        su.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(EntryOutcome::Stopped) => {}
+                    Err(issue) => {
+                        iss.lock().unwrap().push(issue);
+                    }
+                }
+            }));
+
+            // Periodically reap finished task handles to keep memory O(concurrency)
+            if active_handles.len() >= worker_concurrency * 8 {
+                active_handles.retain(|h: &tokio::task::JoinHandle<()>| !h.is_finished());
             }
         }
+
+        // Wait for all in-flight file copies and the scanner thread to shut down cleanly
+        drop(rx);
+        for h in active_handles {
+            let _ = h.await;
+        }
+        let _ = scanner_handle.await;
 
         telemetry_stop.store(true, Ordering::Relaxed);
         if let Some(h) = telemetry_handle {
             let _ = h.await;
         }
 
+        let stopped = self.stop_flag.load(Ordering::Relaxed);
         let final_issues = issues_shared.lock().unwrap().clone();
         let manifest_path = if !final_issues.is_empty() {
             let now = Local::now().fixed_offset();
@@ -244,6 +329,9 @@ impl StandaloneEngine {
         let bytes_copied = completed_bytes.load(Ordering::Relaxed);
         let files_copied = completed_files.load(Ordering::Relaxed);
         let files_skipped_unchanged = skipped_unchanged.load(Ordering::Relaxed);
+        let files_skipped_resumed = skipped_resumed.load(Ordering::Relaxed);
+        let total_files = discovered_files.load(Ordering::Relaxed);
+        let total_bytes = discovered_bytes.load(Ordering::Relaxed);
 
         if let Some(tx) = &self.telemetry_tx {
             let (counts, recent) = summarize_issues(&final_issues);
@@ -257,7 +345,7 @@ impl StandaloneEngine {
                 completed_bytes: bytes_copied,
                 total_files,
                 completed_files: files_copied,
-                skipped_unchanged_files: files_skipped_unchanged,
+                skipped_unchanged_files: files_skipped_unchanged + files_skipped_resumed,
                 current_speed_bps: 0,
                 speed_history_mbps: Vec::new(),
                 files_per_sec: 0.0,
@@ -270,6 +358,7 @@ impl StandaloneEngine {
                 large_lane_workers: 0,
                 pair_current: pairs.len().max(1) as u64,
                 pair_total: pairs.len().max(1) as u64,
+                scanning: false,
                 paused: false,
                 finished: true,
                 eta_secs: Some(0),
@@ -281,10 +370,11 @@ impl StandaloneEngine {
         Ok(CopyReport {
             files_copied,
             files_skipped_unchanged,
+            files_skipped_resumed,
             bytes_copied,
             issues: final_issues,
             manifest_path,
-            spilled_to_redb,
+            stopped,
         })
     }
 }
@@ -292,6 +382,7 @@ impl StandaloneEngine {
 enum EntryOutcome {
     Copied(u64),
     SkippedUnchanged(u64),
+    Stopped,
 }
 
 async fn copy_one_entry(
@@ -299,7 +390,12 @@ async fn copy_one_entry(
     options: &CopyOptions,
     governor: &Arc<ResourceGovernor>,
     topology: StorageTopology,
+    stop_flag: &AtomicBool,
 ) -> Result<EntryOutcome, IssueRecord> {
+    if stop_flag.load(Ordering::Relaxed) {
+        return Ok(EntryOutcome::Stopped);
+    }
+
     if let Some(parent) = entry.dst_path.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(e) = std::fs::create_dir_all(parent) {
@@ -383,7 +479,6 @@ async fn copy_one_entry(
     let preserve_meta = options.preserve_meta;
     let mode = entry.mode;
 
-    // Stream chunks using the slab buffer
     let mut offset = 0u64;
     let mut src_hasher = if verify {
         Some(blake3::Hasher::new())
@@ -391,7 +486,6 @@ async fn copy_one_entry(
         None
     };
 
-    // Create / truncate destination file and preallocate
     {
         let dst_create = dst_p.clone();
         let init_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -420,6 +514,9 @@ async fn copy_one_entry(
     let mut copied_total = 0u64;
 
     loop {
+        if stop_flag.load(Ordering::Relaxed) {
+            return Ok(EntryOutcome::Stopped);
+        }
         governor.wait_if_paused().await;
         let src_read_p = src_p.clone();
         let dst_write_p = dst_p.clone();
@@ -427,7 +524,6 @@ async fn copy_one_entry(
         let mut chunk_buf =
             vec![0u8; chunk_cap.min((expected_size.saturating_sub(offset) as usize).max(4096))];
 
-        // Read + write via blocking I/O worker pool, bounded by slab acquisition above
         let io_res = tokio::task::spawn_blocking(move || -> std::io::Result<(usize, Vec<u8>)> {
             let mut src_f = File::open(&src_read_p)?;
             src_f.seek(SeekFrom::Start(cur_offset))?;
@@ -458,7 +554,6 @@ async fn copy_one_entry(
             break;
         }
 
-        // Copy into slab to account for slab usage & optionally hash on CPU pool
         slab[..n].copy_from_slice(&data);
         if let Some(ref mut hasher) = src_hasher {
             let to_hash = data;
@@ -479,7 +574,6 @@ async fn copy_one_entry(
 
     drop(slab);
 
-    // Check if source changed during read
     if let Ok(after_meta) = std::fs::metadata(&entry.src_path) {
         let (after_mtime, _) = read_meta_mtime_mode(&after_meta);
         if after_meta.len() != expected_size || after_mtime != expected_mtime {
@@ -565,14 +659,13 @@ mod tests {
     use ehc_core::types::ResourceLimits;
 
     #[tokio::test]
-    async fn test_milestone2_standalone_batch_spill_and_manifest_reingest() {
+    async fn test_milestone2_standalone_batch_streaming_and_manifest_reingest() {
         let tmp = tempfile::tempdir().unwrap();
         let src_dir = tmp.path().join("src_tree");
         let dst_dir = tmp.path().join("dst_tree");
         let state_dir = tmp.path().join("state");
         std::fs::create_dir_all(&src_dir).unwrap();
 
-        // Create 200 small files (exceeds spill_threshold=50 -> tests redb spill!)
         for i in 0..200 {
             let sub = src_dir.join(format!("sub_{}", i % 10));
             std::fs::create_dir_all(&sub).unwrap();
@@ -582,7 +675,6 @@ mod tests {
             )
             .unwrap();
         }
-        // Create a 2 MiB compressible file + 2 MiB incompressible file
         let comp_path = src_dir.join("logs.txt");
         std::fs::write(&comp_path, b"eh.Copy log entry line\n".repeat(100_000)).unwrap();
 
@@ -598,7 +690,6 @@ mod tests {
             .collect();
         std::fs::write(&incomp_path, &rand_data).unwrap();
 
-        // Also test a mixed quoted/unquoted --batch list with a missing file to trigger manifest
         let spaced_src = tmp.path().join("folder with spaces");
         let spaced_dst = tmp.path().join("target with spaces");
         std::fs::create_dir_all(&spaced_src).unwrap();
@@ -632,7 +723,6 @@ mod tests {
             verify: true,
             sync: false,
             preserve_meta: true,
-            spill_threshold: 50,
             ..CopyOptions::default()
         };
         let engine = StandaloneEngine::new(gov.clone(), opts.clone(), state_dir.clone(), None);
@@ -641,12 +731,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(report.spilled_to_redb, "expected spill to redb");
+        assert!(!report.stopped);
         assert_eq!(report.files_copied, 203);
         assert_eq!(report.issues.len(), 1);
         let manifest_path = report.manifest_path.expect("expected manifest file");
 
-        // Verify byte-for-byte BLAKE3 equality
         assert_eq!(
             hash_file_blake3(&comp_path).unwrap(),
             hash_file_blake3(&dst_dir.join("logs.txt")).unwrap()
@@ -660,7 +749,6 @@ mod tests {
             b"spaced hello"
         );
 
-        // Create the previously missing file and re-ingest manifest!
         std::fs::write(&missing_src, b"now unlocked").unwrap();
         let parsed_manifest = parse_manifest_file(&manifest_path).unwrap();
         assert_eq!(parsed_manifest.records.len(), 1);
@@ -680,5 +768,85 @@ mod tests {
             .unwrap();
         assert!(retry_report.issues.is_empty());
         assert_eq!(std::fs::read(&missing_dst).unwrap(), b"now unlocked");
+    }
+
+    #[tokio::test]
+    async fn test_stop_and_resume_later_with_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        let dst_dir = tmp.path().join("dst");
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        // Create 40 files (~32 KiB each)
+        for i in 0..40 {
+            std::fs::write(
+                src_dir.join(format!("item_{:02}.dat", i)),
+                vec![(i as u8).wrapping_add(1); 32 * 1024],
+            )
+            .unwrap();
+        }
+
+        // Pace bandwidth briefly so we can cleanly trigger stop mid-run
+        let gov = ResourceGovernor::new(
+            ResourceLimits {
+                max_speed_bps: Some(2 * 1024 * 1024),
+                max_ram_bytes: 16 * 1024 * 1024,
+                max_cpu_percent: 80,
+            },
+            None,
+            256 * 1024,
+        );
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_trigger = Arc::clone(&stop_flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            stop_trigger.store(true, Ordering::SeqCst);
+        });
+
+        let opts1 = CopyOptions {
+            verify: true,
+            resume: false,
+            ..CopyOptions::default()
+        };
+        let engine1 = StandaloneEngine::new(gov.clone(), opts1, state_dir.clone(), None)
+            .with_stop_flag(stop_flag);
+        let rep1 = engine1.copy_single(&src_dir, &dst_dir).await.unwrap();
+        assert!(rep1.stopped, "expected first run to stop cleanly");
+        assert!(
+            rep1.files_copied > 0,
+            "expected partial progress before stop"
+        );
+        assert!(
+            rep1.files_copied < 40,
+            "expected incomplete run before stop"
+        );
+
+        // Now resume with unlimited speed and --resume!
+        gov.bandwidth.set_rate_bps(None);
+        let opts2 = CopyOptions {
+            verify: true,
+            resume: true,
+            ..CopyOptions::default()
+        };
+        let engine2 = StandaloneEngine::new(gov, opts2, state_dir, None);
+        let rep2 = engine2.copy_single(&src_dir, &dst_dir).await.unwrap();
+        assert!(!rep2.stopped);
+        assert_eq!(rep2.files_copied, 40);
+        assert!(
+            rep2.files_skipped_resumed >= rep1.files_copied,
+            "expected previously completed files ({}) to be skipped on resume (got {})",
+            rep1.files_copied,
+            rep2.files_skipped_resumed
+        );
+
+        // Verify all 40 files match byte-for-byte
+        for i in 0..40 {
+            let name = format!("item_{:02}.dat", i);
+            assert_eq!(
+                hash_file_blake3(&src_dir.join(&name)).unwrap(),
+                hash_file_blake3(&dst_dir.join(&name)).unwrap()
+            );
+        }
     }
 }

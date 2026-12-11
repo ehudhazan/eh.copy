@@ -1,6 +1,7 @@
 //! Topology-aware storage engine, OS fast paths, redb spill-to-disk scan index,
 //! standalone copy engine, batch multi-pair runner, and issue/manifest collector.
 
+pub mod checkpoint;
 pub mod engine;
 pub mod fastpath;
 pub mod index;
@@ -9,6 +10,7 @@ pub mod walker;
 
 use thiserror::Error;
 
+pub use checkpoint::CheckpointJournal;
 pub use engine::{CopyReport, StandaloneEngine};
 pub use index::{FileEntry, ScanIndex};
 pub use topology::{probe_topology, StorageTopology};
