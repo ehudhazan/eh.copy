@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# Cargo lockfile is tracked for binaries/workspaces; uncomment if library-only
+# Cargo.lock
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local runtime state / test outputs
+/state/
+ehcopy-issues-*.txt
