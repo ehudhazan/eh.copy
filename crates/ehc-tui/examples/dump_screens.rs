@@ -90,6 +90,8 @@ fn main() {
         compressed_frames: 318,
         active_connections: 1,
         active_transfers: Vec::new(),
+        copy_options: ehc_core::types::CopyOptions::default(),
+        max_parallel_lanes: 8,
         role: ehc_core::types::NodeRole::Client,
         active_limits: ResourceLimits {
             max_speed_bps: Some(200 * 1024 * 1024),

@@ -228,6 +228,10 @@ pub struct TelemetrySnapshot {
     pub active_connections: u64,
     #[serde(default)]
     pub active_transfers: Vec<ActiveTransfer>,
+    #[serde(default)]
+    pub copy_options: CopyOptions,
+    #[serde(default)]
+    pub max_parallel_lanes: u32,
     pub active_limits: ResourceLimits,
     pub ram_used_bytes: u64,
     pub cpu_percent: u8,
@@ -268,6 +272,8 @@ impl Default for TelemetrySnapshot {
             compressed_frames: 0,
             active_connections: 0,
             active_transfers: Vec::new(),
+            copy_options: CopyOptions::default(),
+            max_parallel_lanes: 0,
             active_limits: ResourceLimits::default(),
             ram_used_bytes: 0,
             cpu_percent: 0,

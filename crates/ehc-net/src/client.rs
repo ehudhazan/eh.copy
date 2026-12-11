@@ -267,6 +267,7 @@ impl EhcopyClient {
             let if_large = Arc::clone(&in_flight_large);
             let iss = Arc::clone(&issues);
             let stop = Arc::clone(&telemetry_stop);
+            let opts_tel = options.clone();
             let srv_clock = self.server_clock;
             tokio::spawn(async move {
                 let mut prev_bytes = 0u64;
@@ -336,6 +337,8 @@ impl EhcopyClient {
                         compressed_frames: st.compressed_frames,
                         active_connections: 1,
                         active_transfers: active_list,
+                        copy_options: opts_tel.clone(),
+                        max_parallel_lanes: gov.target_parallel_lanes(4) as u32,
                         active_limits: gov.active_limits(),
                         ram_used_bytes: gov.slab_pool.in_use_bytes(),
                         cpu_percent: gov.cpu.max_cpu_percent(),
@@ -686,6 +689,8 @@ impl EhcopyClient {
             compressed_frames: final_stats.compressed_frames,
             active_connections: 1,
             active_transfers: Vec::new(),
+            copy_options: options.clone(),
+            max_parallel_lanes: self.governor.target_parallel_lanes(4) as u32,
             active_limits: self.governor.active_limits(),
             ram_used_bytes: 0,
             cpu_percent: self.governor.cpu.max_cpu_percent(),

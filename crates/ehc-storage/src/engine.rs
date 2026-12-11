@@ -144,6 +144,7 @@ impl StandaloneEngine {
             let cp = Arc::clone(&current_pair);
             let iss = Arc::clone(&issues_shared);
             let stop = Arc::clone(&telemetry_stop);
+            let opts_tel = self.options.clone();
             let pair_total = pairs.len().max(1) as u64;
             tokio::spawn(async move {
                 let mut prev_bytes = 0u64;
@@ -210,6 +211,8 @@ impl StandaloneEngine {
                         compressed_frames: 0,
                         active_connections: 0,
                         active_transfers: active_list,
+                        copy_options: opts_tel.clone(),
+                        max_parallel_lanes: gov.target_parallel_lanes(base_min_lanes) as u32,
                         active_limits: gov.active_limits(),
                         ram_used_bytes: gov.slab_pool.in_use_bytes(),
                         cpu_percent: gov.cpu.max_cpu_percent(),
@@ -440,6 +443,8 @@ impl StandaloneEngine {
                 compressed_frames: 0,
                 active_connections: 0,
                 active_transfers: Vec::new(),
+                copy_options: self.options.clone(),
+                max_parallel_lanes: self.governor.target_parallel_lanes(base_min_lanes) as u32,
                 active_limits: self.governor.active_limits(),
                 ram_used_bytes: 0,
                 cpu_percent: self.governor.cpu.max_cpu_percent(),

@@ -513,6 +513,8 @@ async fn main() -> Result<()> {
                     role: NodeRole::Client,
                     source_clock: ClockInfo::now_local(),
                     target_clock: client.server_clock,
+                    copy_options: opts.clone(),
+                    max_parallel_lanes: gov.target_parallel_lanes(4) as u32,
                     active_limits: gov.active_limits(),
                     ..TelemetrySnapshot::default()
                 });
@@ -784,6 +786,8 @@ async fn main() -> Result<()> {
                         sess_raw_frames,
                         sess_comp_frames,
                         sess_fps,
+                        sess_opts,
+                        sess_max_lanes,
                     ) = if let Some(cs) = client_snap {
                         (
                             cs.source_clock,
@@ -803,6 +807,8 @@ async fn main() -> Result<()> {
                             cs.raw_frames,
                             cs.compressed_frames,
                             cs.files_per_sec,
+                            cs.copy_options,
+                            cs.max_parallel_lanes,
                         )
                     } else {
                         (
@@ -823,6 +829,8 @@ async fn main() -> Result<()> {
                             raw_frames,
                             compressed_frames,
                             files_per_sec,
+                            CopyOptions::default(),
+                            gov_hb.target_parallel_lanes(4) as u32,
                         )
                     };
 
@@ -847,6 +855,8 @@ async fn main() -> Result<()> {
                         compressed_frames: sess_comp_frames,
                         active_connections: conns,
                         active_transfers,
+                        copy_options: sess_opts,
+                        max_parallel_lanes: sess_max_lanes,
                         active_limits: gov_hb.active_limits(),
                         ram_used_bytes: gov_hb.slab_pool.in_use_bytes(),
                         cpu_percent: gov_hb.cpu.max_cpu_percent(),

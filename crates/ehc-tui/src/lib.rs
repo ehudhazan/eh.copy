@@ -241,7 +241,7 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
             Constraint::Length(3), // 0: Top bar (Role, Mode, Clocks, Profile)
             Constraint::Length(4), // 1: Sparkline throughput
             Constraint::Length(4), // 2: Progress gauge
-            Constraint::Length(3), // 3: Resource governor
+            Constraint::Length(4), // 3: Resource governor & copy settings
             Constraint::Length(5), // 4: Transfer totals & compression summary
             Constraint::Min(4),    // 5: Active parallel transfers (or Issues pane)
             Constraint::Length(1), // 6: Hotkeys footer
@@ -412,7 +412,7 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
         .label(gauge_label);
     frame.render_widget(gauge, chunks[2]);
 
-    // 4. Resource Governor Bar
+    // 4. Resource Governor & Active Settings Bar
     let speed_cap = match snap.active_limits.max_speed_bps {
         Some(bps) if bps >= 1024 * 1024 * 1024 => {
             format!("{:.1} GB/s", bps as f64 / (1024.0 * 1024.0 * 1024.0))
@@ -421,18 +421,58 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
         Some(bps) => format!("{} KB/s", (bps / 1024).max(1)),
         None => "unlimited".to_string(),
     };
-    let gov_text = format!(
-        "Speed: {:.1} MB/s (cap: {})  |  RAM Slab Pool: {} / {} MB  |  CPU Cap: {}%",
+    let lanes_cap_part = if snap.max_parallel_lanes > 0 {
+        format!("  |  Max Lanes: {}", snap.max_parallel_lanes)
+    } else {
+        String::new()
+    };
+    let gov_line = Line::from(format!(
+        "Speed: {:.1} MB/s (cap: {})  |  RAM: {} / {} MB  |  CPU: {}%{}",
         speed_mbps,
         speed_cap,
         snap.ram_used_bytes / (1024 * 1024),
         snap.active_limits.max_ram_bytes / (1024 * 1024),
         snap.active_limits.max_cpu_percent,
-    );
-    let gov_widget = Paragraph::new(gov_text).block(
+        lanes_cap_part,
+    ));
+
+    let opt = &snap.copy_options;
+    let flag_span = |name: &str, enabled: bool, on_txt: &str, off_txt: &str| {
+        if enabled {
+            Span::styled(
+                format!("[{}:{}]", name, on_txt),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                format!("[{}:{}]", name, off_txt),
+                Style::default().fg(Color::DarkGray),
+            )
+        }
+    };
+    let settings_line = Line::from(vec![
+        Span::raw("Settings: "),
+        flag_span("SYNC", opt.sync, "ON", "OFF"),
+        Span::raw(" "),
+        flag_span("VERIFY", opt.verify, "ON", "OFF"),
+        Span::raw(" "),
+        flag_span("PRESERVE-META", opt.preserve_meta, "ON", "OFF"),
+        Span::raw(" "),
+        flag_span("RESUME", opt.resume, "ON", "OFF"),
+        Span::raw(" "),
+        flag_span("LINKS", opt.dereference_links, "FOLLOW", "SKIP"),
+        Span::styled(
+            format!("  |  Chunk: {}", format_bytes(opt.chunk_size as u64)),
+            Style::default().fg(Color::Gray),
+        ),
+    ]);
+
+    let gov_widget = Paragraph::new(vec![gov_line, settings_line]).block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Resource Governor"),
+            .title("Resource Governor & Settings"),
     );
     frame.render_widget(gov_widget, chunks[3]);
 
