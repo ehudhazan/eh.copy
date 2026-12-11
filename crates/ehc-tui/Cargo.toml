@@ -10,3 +10,6 @@ ehc-core.workspace = true
 ratatui.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true

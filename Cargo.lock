@@ -556,6 +556,7 @@ dependencies = [
 name = "ehc-tui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "crossterm",
  "ehc-core",
  "ratatui",

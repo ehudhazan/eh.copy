@@ -14,6 +14,19 @@ A blazing-fast, portable, zero-install file copy tool written in **Rust** for **
 
 ---
 
+## Live TUI Screenshots
+
+### Main Dashboard (Dual Clocks, Throughput Sparkline, Progress & Resource Governor)
+![eh.Copy Live TUI Dashboard](docs/screenshots/tui-dashboard.png)
+
+### Live Resource Limits Editor (`[l]` Hotkey)
+![eh.Copy Live Limits Modal](docs/screenshots/tui-limits-modal.png)
+
+### Issues & Retry Queue Pane (`[e]` Hotkey)
+![eh.Copy Issues Pane](docs/screenshots/tui-issues-pane.png)
+
+---
+
 ## Building from Source
 
 ```bash
@@ -254,10 +267,16 @@ max_cpu_percent = 95
 
 The multi-stage [Dockerfile](Dockerfile) compiles a static `x86_64-unknown-linux-musl` binary onto `gcr.io/distroless/static-debian12` (`~8.8 MB` total image size).
 
-### Build the Image
+Pre-built image on Docker Hub: **`ehudhazan/ehcopy:latest`**
+
+### Pull or Build the Image
 
 ```bash
-docker build -t ehcopy:latest .
+# Pull pre-built image from Docker Hub
+docker pull ehudhazan/ehcopy:latest
+
+# Or build locally
+docker build -t ehudhazan/ehcopy:latest .
 ```
 
 ### Common Docker Flags Explained
@@ -279,7 +298,7 @@ docker run --rm -it \
   -v /data/src:/src:ro \
   -v /data/trg:/trg \
   -v /data/state:/state \
-  ehcopy:latest copy /src /trg --sync --verify --preserve-meta --state /state
+  ehudhazan/ehcopy:latest copy /src /trg --sync --verify --preserve-meta --state /state
 ```
 
 #### 2. Headless Standalone Copy with Resource Caps & NDJSON Output
@@ -290,7 +309,7 @@ docker run --rm \
   -v /data/src:/src:ro \
   -v /data/trg:/trg \
   -v /data/state:/state \
-  ehcopy:latest copy /src /trg --verify --max-speed 100MB/s --state /state --json
+  ehudhazan/ehcopy:latest copy /src /trg --verify --max-speed 100MB/s --state /state --json
 ```
 *(eh.Copy automatically reads cgroup v2 `memory.max` and `cpu.max` inside Docker to prevent OOM kills.)*
 
@@ -302,7 +321,7 @@ docker run --rm -it \
   -e TZ="Asia/Jerusalem" \
   -v /data:/data \
   -v /data/state:/state \
-  ehcopy:latest run --batch /data/jobs.txt --sync --verify --state /state
+  ehudhazan/ehcopy:latest run --batch /data/jobs.txt --sync --verify --state /state
 ```
 
 #### 4. Re-Ingest an Issue Manifest
@@ -312,7 +331,7 @@ docker run --rm -it \
   -e TERM="${TERM:-xterm-256color}" \
   -v /data:/data \
   -v /data/state:/state \
-  ehcopy:latest run --manifest /state/ehcopy-issues-20261211-1415.txt --state /state
+  ehudhazan/ehcopy:latest run --manifest /state/ehcopy-issues-20261211-1415.txt --state /state
 ```
 
 #### 5. Detached Receiver Server + Live TUI Attach
@@ -324,7 +343,7 @@ docker run -d --name ehcopy-srv \
   -e TZ="Asia/Jerusalem" \
   -v /data/trg:/trg \
   -v /data/state:/state \
-  ehcopy:latest serve --listen 0.0.0.0:9000 --root /trg --max-ram 512M --max-cpu 50% --state /state
+  ehudhazan/ehcopy:latest serve --listen 0.0.0.0:9000 --root /trg --max-ram 512M --max-cpu 50% --state /state
 
 # Check the generated one-time pairing token
 docker logs ehcopy-srv
@@ -344,5 +363,5 @@ docker run --rm -it \
   -e TERM="${TERM:-xterm-256color}" \
   -v /data/src:/src:ro \
   -v /data/state:/state \
-  ehcopy:latest copy /src ehcopy://10.0.0.5:9000/backup --token EHC-A1B2-C3D4-E5F6 --state /state
+  ehudhazan/ehcopy:latest copy /src ehcopy://10.0.0.5:9000/backup --token EHC-A1B2-C3D4-E5F6 --state /state
 ```
