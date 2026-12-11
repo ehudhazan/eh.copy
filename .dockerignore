@@ -2,4 +2,6 @@
 /.git
 /.ehcopy-state
 /state
+/docs
+README.md
 ehcopy-issues-*.txt

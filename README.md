@@ -281,10 +281,11 @@ docker build -t ehudhazan/ehcopy:latest .
 
 ### Common Docker Flags Explained
 
+- `-v <host_path>:<container_path>`: Required so the container can access files on your host (containers have an isolated filesystem).
 - `--user "$(id -u):$(id -g)"`: Preserve host UID/GID ownership on copied files and state artifacts.
-- `-it -e TERM="${TERM:-xterm-256color}"`: Enable full interactive TUI rendering inside Docker.
-- `-e TZ="Asia/Jerusalem"`: Set container local timezone for dual-clock display and schedule windows.
-- `-v /host/state:/state`: Persist `redb` spill indexes, issue manifests, and the IPC socket (`ehcopy.sock`) for `attach`.
+- `-it`: Attach an interactive terminal for the live TUI (`TERM=xterm-256color` is set as a default inside the image).
+- `-e TZ="Asia/Jerusalem"` *(optional)*: Override the default UTC timezone so dual clocks and `ehcopy.toml` time-window schedules use your local wall-clock time.
+- `-v /host/state:/state` *(optional for `serve`)*: Persist `redb` spill indexes, issue manifests, and the IPC socket (`ehcopy.sock`) on the host.
 - `--network host` (or `-p 9000:9000/udp`): Expose the QUIC UDP port in Client-Server mode.
 
 ### Docker Run Examples
@@ -293,8 +294,6 @@ docker build -t ehudhazan/ehcopy:latest .
 ```bash
 docker run --rm -it \
   --user "$(id -u):$(id -g)" \
-  -e TERM="${TERM:-xterm-256color}" \
-  -e TZ="Asia/Jerusalem" \
   -v /data/src:/src:ro \
   -v /data/trg:/trg \
   -v /data/state:/state \
@@ -317,8 +316,6 @@ docker run --rm \
 ```bash
 docker run --rm -it \
   --user "$(id -u):$(id -g)" \
-  -e TERM="${TERM:-xterm-256color}" \
-  -e TZ="Asia/Jerusalem" \
   -v /data:/data \
   -v /data/state:/state \
   ehudhazan/ehcopy:latest run --batch /data/jobs.txt --sync --verify --state /state
@@ -328,7 +325,6 @@ docker run --rm -it \
 ```bash
 docker run --rm -it \
   --user "$(id -u):$(id -g)" \
-  -e TERM="${TERM:-xterm-256color}" \
   -v /data:/data \
   -v /data/state:/state \
   ehudhazan/ehcopy:latest run --manifest /state/ehcopy-issues-20261211-1415.txt --state /state
@@ -336,7 +332,7 @@ docker run --rm -it \
 
 #### 5. Detached Receiver Server + Live TUI Attach
 ```bash
-# Start detached QUIC+TLS receiver server
+# Start detached QUIC+TLS receiver server (add -e TZ="Asia/Jerusalem" for local schedule clock)
 docker run -d --name ehcopy-srv \
   --network host \
   --user "$(id -u):$(id -g)" \
@@ -349,7 +345,7 @@ docker run -d --name ehcopy-srv \
 docker logs ehcopy-srv
 
 # Attach live TUI to the running container (press 'q' to detach without stopping the server)
-docker exec -it -e TERM="${TERM:-xterm-256color}" ehcopy-srv /ehcopy attach --state /state
+docker exec -it ehcopy-srv /ehcopy attach --state /state
 
 # Or stream live JSON telemetry from the running container
 docker exec ehcopy-srv /ehcopy attach --state /state --json
@@ -360,7 +356,6 @@ docker exec ehcopy-srv /ehcopy attach --state /state --json
 docker run --rm -it \
   --network host \
   --user "$(id -u):$(id -g)" \
-  -e TERM="${TERM:-xterm-256color}" \
   -v /data/src:/src:ro \
   -v /data/state:/state \
   ehudhazan/ehcopy:latest copy /src ehcopy://10.0.0.5:9000/backup --token EHC-A1B2-C3D4-E5F6 --state /state
