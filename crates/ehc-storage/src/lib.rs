@@ -10,7 +10,7 @@ pub mod walker;
 
 use thiserror::Error;
 
-pub use checkpoint::CheckpointJournal;
+pub use checkpoint::{CheckpointEntry, CheckpointJournal};
 pub use engine::{CopyReport, StandaloneEngine};
 pub use index::{FileEntry, ScanIndex};
 pub use topology::{probe_topology, StorageTopology};

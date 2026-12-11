@@ -10,7 +10,7 @@ use ehc_core::types::{
 use ehc_governor::{ResourceGovernor, ScheduleEvaluator};
 use ehc_ipc::{IpcClient, IpcServer};
 use ehc_net::{generate_random_token, EhcopyClient, EhcopyServer};
-use ehc_storage::StandaloneEngine;
+use ehc_storage::{CheckpointJournal, StandaloneEngine};
 use ehc_tui::run_tui_loop;
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
@@ -226,6 +226,34 @@ EXAMPLES:
         #[arg(long, value_name = "DIR", default_value = "./.ehcopy-state")]
         state: PathBuf,
         /// Stream newline-delimited JSON (NDJSON) telemetry to stdout instead of opening the TUI.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect completed files recorded in `<state_dir>/checkpoint.redb`.
+    #[command(after_help = "\
+EXAMPLES:
+  # Show checkpoint summary and first 50 completed files
+  ehcopy checkpoint --state ./state
+
+  # Show all entries matching a filter
+  ehcopy checkpoint --state ./state --filter .rlib --limit 0
+
+  # Dump all checkpoint entries as NDJSON
+  ehcopy checkpoint --state ./state --json")]
+    Checkpoint {
+        /// State directory containing `checkpoint.redb`.
+        #[arg(long, value_name = "DIR", default_value = "./.ehcopy-state")]
+        state: PathBuf,
+        /// Maximum number of entries to print (0 = all; default: 50 in text mode, all in --json).
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Filter entries whose source or destination path contains this substring.
+        #[arg(long, value_name = "TEXT")]
+        filter: Option<String>,
+        /// Print only the summary count and total bytes without listing individual files.
+        #[arg(long)]
+        summary: bool,
+        /// Emit entries as newline-delimited JSON (NDJSON).
         #[arg(long)]
         json: bool,
     },
@@ -1137,6 +1165,90 @@ async fn main() -> Result<()> {
 
             run_tui_loop(tel_rx, cmd_tx, false).await?;
             bridge.abort();
+        }
+
+        Commands::Checkpoint {
+            state,
+            limit,
+            filter,
+            summary,
+            json,
+        } => {
+            let mut entries = CheckpointJournal::read_entries(&state)?;
+            let total_entries = entries.len();
+            let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+
+            if let Some(ref f) = filter {
+                entries.retain(|e| e.src.contains(f) || e.dst.contains(f));
+            }
+            let matched = entries.len();
+            let matched_bytes: u64 = entries.iter().map(|e| e.size).sum();
+
+            let max_show = match limit {
+                Some(0) => entries.len(),
+                Some(n) => n.min(entries.len()),
+                None if json => entries.len(),
+                None => 50.min(entries.len()),
+            };
+
+            if json {
+                if summary {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "checkpoint": state.join("checkpoint.redb").display().to_string(),
+                            "total_files": total_entries,
+                            "total_bytes": total_bytes,
+                            "matched_files": matched,
+                            "matched_bytes": matched_bytes,
+                        })
+                    );
+                } else {
+                    for e in entries.iter().take(max_show) {
+                        println!("{}", serde_json::to_string(e)?);
+                    }
+                }
+                return Ok(());
+            }
+
+            println!(
+                "Checkpoint: {}",
+                state.join("checkpoint.redb").display()
+            );
+            if filter.is_some() {
+                println!(
+                    "Completed files: {} ({} total) | Matched: {} ({})",
+                    total_entries,
+                    format_bytes(total_bytes),
+                    matched,
+                    format_bytes(matched_bytes),
+                );
+            } else {
+                println!(
+                    "Completed files: {} ({} total)",
+                    total_entries,
+                    format_bytes(total_bytes),
+                );
+            }
+
+            if !summary && !entries.is_empty() {
+                if max_show < matched {
+                    println!(
+                        "Showing {} of {} entries (use --limit 0 to show all):",
+                        max_show, matched
+                    );
+                }
+                for e in entries.iter().take(max_show) {
+                    let ts = ClockInfo {
+                        unix_secs: e.mtime_secs,
+                        utc_offset_secs: 0,
+                    }
+                    .to_fixed_offset()
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                    .unwrap_or_else(|| e.mtime_secs.to_string());
+                    println!("  {:>10}  {}  {} -> {}", format_bytes(e.size), ts, e.src, e.dst);
+                }
+            }
         }
     }
 

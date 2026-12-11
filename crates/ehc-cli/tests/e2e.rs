@@ -62,6 +62,22 @@ fn test_cli_standalone_copy_sync_verify_and_json() {
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
     let last2: serde_json::Value = serde_json::from_str(stdout2.lines().last().unwrap()).unwrap();
     assert_eq!(last2["skipped_unchanged_files"], 50);
+
+    // Inspect checkpoint.redb via `ehcopy checkpoint --json`
+    let out3 = Command::new(ehcopy_bin())
+        .args([
+            "checkpoint",
+            "--state",
+            state.to_str().unwrap(),
+            "--json",
+            "--summary",
+        ])
+        .output()
+        .expect("failed to execute ehcopy checkpoint");
+    assert!(out3.status.success());
+    let cp_val: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out3.stdout).trim()).unwrap();
+    assert_eq!(cp_val["total_files"], 50);
 }
 
 #[test]
@@ -117,6 +133,7 @@ fn test_cli_help_outputs_for_all_subcommands() {
         vec!["serve", "--help"],
         vec!["run", "--help"],
         vec!["attach", "--help"],
+        vec!["checkpoint", "--help"],
     ] {
         let out = Command::new(ehcopy_bin())
             .args(&args)

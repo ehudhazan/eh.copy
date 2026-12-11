@@ -70,8 +70,9 @@ Commands:
   copy    Copy a source file/directory to a local path or `ehcopy://host:port/subpath` server
   serve   Run a zero-install QUIC + TLS 1.3 receiver server
   run     Execute a multi-pair `--batch` SRC TRG list file or re-ingest an issue `--manifest`
-  attach  Attach live TUI (or `--json` stream) to a running local/container ehcopy session
-  help    Print this message or the help of the given subcommand(s)
+  attach      Attach live TUI (or `--json` stream) to a running local/container ehcopy session
+  checkpoint  Inspect completed files recorded in `<state_dir>/checkpoint.redb`
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
   -h, --help     Print help
@@ -218,6 +219,36 @@ ehcopy attach --state /state
 
 # Stream NDJSON telemetry from a running session
 ehcopy attach --state /state --json
+```
+
+---
+
+### `ehcopy checkpoint`
+
+Inspect completed files recorded in `<state_dir>/checkpoint.redb` (read-only, safe on Linux, Windows, and Docker).
+
+```text
+Usage: ehcopy checkpoint [OPTIONS]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--state <DIR>` | `./.ehcopy-state` | State directory containing `checkpoint.redb` |
+| `--limit <N>` | `50` (all in `--json`) | Max entries to display (`0` = show all) |
+| `--filter <TEXT>` | — | Only show entries whose source or destination contains `<TEXT>` |
+| `--summary` | `false` | Print only file count and total bytes |
+| `--json` | `false` | Emit entries (or summary) as NDJSON |
+
+**Examples:**
+```bash
+# Show checkpoint summary and first 50 entries
+ehcopy checkpoint --state ./state
+
+# Show all matching entries
+ehcopy checkpoint --state ./state --filter .log --limit 0
+
+# Dump all entries as NDJSON
+ehcopy checkpoint --state ./state --json
 ```
 
 ---
