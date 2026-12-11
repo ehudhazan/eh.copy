@@ -1,3 +1,348 @@
 # eh.Copy (`ehcopy`)
 
-A fast, portable, zero-install file copy tool in Rust for Linux x64 and Windows x64, featuring Standalone and Client-Server modes, batch `SRC TRG` list files, smart compression, unified resource governors, scheduled time windows, and a live TUI.
+A blazing-fast, portable, zero-install file copy tool written in **Rust** for **Linux x64** (static musl — runs on Ubuntu, RHEL, Alpine, `distroless/static`, and `scratch`) and **Windows x64** (`ehcopy.exe`).
+
+## Features
+
+- **Zero-Install Portability:** Single static binary with zero runtime dependencies (no OpenSSL, no `glibc`, no `ncurses`, no SQLite C libs).
+- **Standalone & Client-Server Modes:** Local topology-aware copying (`copy_file_range` / `fallocate` fast paths, same-disk sequential burst mode) and QUIC + TLS 1.3 Client-Server mode with one-time token pairing and credit-based backpressure.
+- **3-Tier Smart Compression:** Extension fast-path, magic-byte sniffing, and adaptive first-chunk trial. Originally compressed files (`.zip`, `.zst`, `.gz`, `.jpg`, `.mp4`, etc.) are sent `RAW` untouched; compressible small files pack into Zstd micro-batches and large files stream with LZ4/Zstd chunks.
+- **Unified Resource Governors & Schedules:** Deterministic RAM Buffer Slab Pool, async Token-Bucket bandwidth cap, bounded `rayon` CPU governor, automatic Linux cgroup v2 ceilings, and dual-clock daily/overnight time-window schedules (`ehcopy.toml`).
+- **Windows-Safe Batch Lists (`--batch`):** Ingest hundreds or thousands of `SRC TRG` pairs (files, folders, UNC paths, or `ehcopy://` targets) without POSIX backslash corruption.
+- **Resilient Issue Manifests (`--manifest`):** Never halts on locked/conflicting files — writes a plain-text TSV manifest that you can edit and re-run cleanly.
+- **Live Attachable TUI & Headless JSON:** Immediate-mode `ratatui` dashboard with `attach` / detach over local IPC (Unix socket / Windows Named Pipe), plus `--json` NDJSON streaming for automation.
+
+---
+
+## Building from Source
+
+```bash
+# Development build & full workspace test suite
+cargo test --workspace
+
+# Static Linux x64 binary (musl)
+RUSTFLAGS="-C target-feature=+crt-static" \
+  cargo build --release --target x86_64-unknown-linux-musl -p ehc-cli
+
+# Windows x64 binary (on Windows with MSVC)
+cargo build --release --target x86_64-pc-windows-msvc -p ehc-cli
+
+# Minimal distroless Docker image (~8.8 MB)
+docker build -t ehcopy:latest .
+```
+
+---
+
+## CLI Reference
+
+Run `ehcopy --help` or `ehcopy <subcommand> --help` for built-in help at any time.
+
+### Global Usage
+
+```text
+Usage: ehcopy <COMMAND>
+
+Commands:
+  copy    Copy a source file/directory to a local path or `ehcopy://host:port/subpath` server
+  serve   Run a zero-install QUIC + TLS 1.3 receiver server
+  run     Execute a multi-pair `--batch` SRC TRG list file or re-ingest an issue `--manifest`
+  attach  Attach live TUI (or `--json` stream) to a running local/container ehcopy session
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version
+```
+
+---
+
+### `ehcopy copy`
+
+Copy a source file or directory to a local path, UNC path, or remote `ehcopy://` server.
+
+```text
+Usage: ehcopy copy [OPTIONS] <SRC> <DST>
+```
+
+| Argument / Option | Default | Description |
+|---|---|---|
+| `<SRC>` | *(required)* | Source file or directory path |
+| `<DST>` | *(required)* | Local path, UNC path, or `ehcopy://<HOST>:<PORT>/<SUBPATH>` |
+| `--sync` | `false` | Skip files matching size + mtime (and BLAKE3 hash when `--verify` is set) |
+| `--verify` | `false` | Verify every copied file/chunk end-to-end with BLAKE3 checksums |
+| `--preserve-meta` | `false` | Preserve file modification times (mtime) and permissions |
+| `--dereference-links` | `false` | Follow symlinks instead of recording them as `SKIPPED` |
+| `--token <PSK>` | — | Pairing token required for `ehcopy://` remote targets |
+| `--max-speed <RATE>` | config / unlimited | Throughput cap (e.g., `50MB/s`, `200MB/s`, `unlimited`) |
+| `--max-ram <SIZE>` | config / `256MB` | Hard RAM cap for the Buffer Slab Pool (e.g., `256MB`, `512M`, `1GB`) |
+| `--max-cpu <PERCENT>` | config / `80` | Hard CPU utilization cap percentage (e.g., `50%`, `80`) |
+| `--state <DIR>` | `./.ehcopy-state` | State directory for `redb` spill index, IPC socket, and issue manifests |
+| `--config <FILE>` | — | Path to TOML configuration file (limits & schedules) |
+| `--json` | `false` | Emit headless NDJSON telemetry instead of launching the TUI |
+| `--no-tui` | `false` | Disable interactive TUI even when stdout is a TTY |
+
+**Examples:**
+```bash
+# Local copy with sync, BLAKE3 verification, and metadata preservation
+ehcopy copy /data/src /mnt/backup/dst --sync --verify --preserve-meta
+
+# Throttled local copy with explicit Speed, RAM, and CPU limits
+ehcopy copy /data/src /mnt/backup/dst --max-speed 100MB/s --max-ram 256MB --max-cpu 50%
+
+# Client-to-server copy over QUIC + TLS 1.3
+ehcopy copy /data/src ehcopy://10.0.0.5:9000/backup/app --token EHC-A1B2-C3D4-E5F6
+
+# Headless automation with NDJSON output
+ehcopy copy /data/src /mnt/backup/dst --json --state /var/tmp/ehcopy-state
+```
+
+---
+
+### `ehcopy serve`
+
+Start a zero-install QUIC + TLS 1.3 receiver server. If `--token` is omitted, a random one-time pairing token is generated and printed on startup.
+
+```text
+Usage: ehcopy serve [OPTIONS] --root <DIR>
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--listen <ADDR:PORT>` | `0.0.0.0:9000` | UDP address and port for the QUIC listener |
+| `--root <DIR>` | *(required)* | Root directory under which all received files are stored |
+| `--token <PSK>` | *(auto-generated)* | Pre-shared pairing token for authenticating clients |
+| `--max-speed <RATE>` | config / unlimited | Hard local throughput ceiling |
+| `--max-ram <SIZE>` | config / `256MB` | Hard local RAM ceiling remote peers cannot exceed |
+| `--max-cpu <PERCENT>` | config / `80` | Hard local CPU ceiling remote peers cannot exceed |
+| `--state <DIR>` | `./.ehcopy-state` | State directory for local IPC socket (`ehcopy.sock`) |
+| `--config <FILE>` | — | Optional TOML config file (limits & schedules) |
+| `--json` | `false` | Print server startup metadata as JSON |
+
+**Examples:**
+```bash
+# Start server with auto-generated pairing token
+ehcopy serve --listen 0.0.0.0:9000 --root /mnt/backup
+
+# Start server with explicit token and hard local safety ceilings
+ehcopy serve --listen 0.0.0.0:9000 --root /mnt/backup \
+  --token MY-SECRET-TOKEN --max-ram 512M --max-cpu 50% --state /state
+```
+
+---
+
+### `ehcopy run`
+
+Execute a multi-pair `--batch` `SRC TRG` file or re-ingest an issue `--manifest` TSV file under one unified session and resource governor.
+
+```text
+Usage: ehcopy run [OPTIONS] <--batch <FILE> | --manifest <FILE>>
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--batch <FILE>` | — | Plain-text `SRC TRG` pair list file (conflicts with `--manifest`) |
+| `--manifest <FILE>` | — | Re-ingestible TSV issue manifest (conflicts with `--batch`) |
+| `--token <PSK>` | — | Pairing token for any `ehcopy://` remote targets in the file |
+| `--sync` | `false` | Skip unchanged files |
+| `--verify` | `false` | End-to-end BLAKE3 verification |
+| `--preserve-meta` | `false` | Preserve mtime and permissions |
+| `--dereference-links` | `false` | Follow symlinks |
+| `--max-speed <RATE>` | config / unlimited | Maximum throughput cap |
+| `--max-ram <SIZE>` | config / `256MB` | Hard RAM slab pool cap |
+| `--max-cpu <PERCENT>` | config / `80` | Hard CPU utilization cap |
+| `--state <DIR>` | `./.ehcopy-state` | State directory for `redb` spill index, IPC socket, and manifests |
+| `--config <FILE>` | — | Optional TOML config file |
+| `--json` | `false` | Headless NDJSON telemetry output |
+| `--no-tui` | `false` | Disable interactive TUI |
+
+**Examples:**
+```bash
+# Run a batch list file with schedule config
+ehcopy run --batch jobs.txt --sync --verify --config ehcopy.example.toml
+
+# Run a batch list containing remote ehcopy:// targets
+ehcopy run --batch jobs.txt --token EHC-A1B2-C3D4-E5F6 --state /state
+
+# Re-run failed/locked/renamed items from a generated manifest
+ehcopy run --manifest ./.ehcopy-state/ehcopy-issues-20261211-1415.txt --sync
+```
+
+---
+
+### `ehcopy attach`
+
+Attach the live TUI (or stream `--json` telemetry) to a running local or containerized `ehcopy` job/server via local IPC.
+
+```text
+Usage: ehcopy attach [OPTIONS]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--state <DIR>` | `./.ehcopy-state` | State directory containing the active IPC socket / Named Pipe |
+| `--json` | `false` | Stream live NDJSON telemetry to stdout instead of launching the TUI |
+
+**Examples:**
+```bash
+# Attach live interactive TUI
+ehcopy attach --state /state
+
+# Stream NDJSON telemetry from a running session
+ehcopy attach --state /state --json
+```
+
+---
+
+## Batch `SRC TRG` File Format
+
+The batch parser is **Windows-safe** (it never treats `\` as an escape character), strips UTF-8 BOM, supports both CRLF and LF, skips blank lines and `#` comments, and logs malformed lines as `MANUAL` issues without aborting valid entries:
+
+```text
+# Comments and blank lines are ignored
+"C:\src path\folder A" "D:\trg path\folder A"
+C:\simple\file1.bin D:\backup\file1.bin
+"\\fileserver\share\my docs" "E:\archive\my docs"
+/data/logs/app.log /mnt/backup/logs/app.log
+"/data/with spaces/dir" ehcopy://10.0.0.5:9000/backup/dir
+```
+
+---
+
+## Schedule & Resource Config (`ehcopy.toml`)
+
+See [ehcopy.example.toml](ehcopy.example.toml) for a ready-to-use template supporting daily and overnight wrap-around time windows (`20:00`–`08:00`) and `source` / `target` / `strictest` clock evaluation:
+
+```toml
+[defaults]
+max_speed = "50MB/s"
+max_ram = "256MB"
+max_cpu_percent = 50
+schedule_clock = "strictest" # "source" | "target" | "strictest"
+
+[[schedule]]
+name = "afternoon-burst"
+start = "14:00"
+end = "16:00"
+max_speed = "200MB/s"
+max_ram = "512MB"
+max_cpu_percent = 80
+
+[[schedule]]
+name = "overnight-full"
+start = "20:00"
+end = "08:00"
+max_speed = "unlimited"
+max_ram = "1GB"
+max_cpu_percent = 95
+```
+
+---
+
+## Live TUI Hotkeys
+
+| Key | Action |
+|---|---|
+| `p` | Pause / Resume transfer |
+| `l` | Open Live Resource Limits editor modal (Speed / RAM / CPU) |
+| `r` | Trigger retry queue for `RETRY` issues |
+| `e` | Toggle Issues detail pane |
+| `q` | Detach / Quit TUI |
+
+---
+
+## Docker Usage
+
+The multi-stage [Dockerfile](Dockerfile) compiles a static `x86_64-unknown-linux-musl` binary onto `gcr.io/distroless/static-debian12` (`~8.8 MB` total image size).
+
+### Build the Image
+
+```bash
+docker build -t ehcopy:latest .
+```
+
+### Common Docker Flags Explained
+
+- `--user "$(id -u):$(id -g)"`: Preserve host UID/GID ownership on copied files and state artifacts.
+- `-it -e TERM="${TERM:-xterm-256color}"`: Enable full interactive TUI rendering inside Docker.
+- `-e TZ="Asia/Jerusalem"`: Set container local timezone for dual-clock display and schedule windows.
+- `-v /host/state:/state`: Persist `redb` spill indexes, issue manifests, and the IPC socket (`ehcopy.sock`) for `attach`.
+- `--network host` (or `-p 9000:9000/udp`): Expose the QUIC UDP port in Client-Server mode.
+
+### Docker Run Examples
+
+#### 1. Standalone Bind-Mount Copy with Live TUI
+```bash
+docker run --rm -it \
+  --user "$(id -u):$(id -g)" \
+  -e TERM="${TERM:-xterm-256color}" \
+  -e TZ="Asia/Jerusalem" \
+  -v /data/src:/src:ro \
+  -v /data/trg:/trg \
+  -v /data/state:/state \
+  ehcopy:latest copy /src /trg --sync --verify --preserve-meta --state /state
+```
+
+#### 2. Headless Standalone Copy with Resource Caps & NDJSON Output
+```bash
+docker run --rm \
+  --user "$(id -u):$(id -g)" \
+  --memory 512m --cpus 2 \
+  -v /data/src:/src:ro \
+  -v /data/trg:/trg \
+  -v /data/state:/state \
+  ehcopy:latest copy /src /trg --verify --max-speed 100MB/s --state /state --json
+```
+*(eh.Copy automatically reads cgroup v2 `memory.max` and `cpu.max` inside Docker to prevent OOM kills.)*
+
+#### 3. Batch `SRC TRG` List File Copy
+```bash
+docker run --rm -it \
+  --user "$(id -u):$(id -g)" \
+  -e TERM="${TERM:-xterm-256color}" \
+  -e TZ="Asia/Jerusalem" \
+  -v /data:/data \
+  -v /data/state:/state \
+  ehcopy:latest run --batch /data/jobs.txt --sync --verify --state /state
+```
+
+#### 4. Re-Ingest an Issue Manifest
+```bash
+docker run --rm -it \
+  --user "$(id -u):$(id -g)" \
+  -e TERM="${TERM:-xterm-256color}" \
+  -v /data:/data \
+  -v /data/state:/state \
+  ehcopy:latest run --manifest /state/ehcopy-issues-20261211-1415.txt --state /state
+```
+
+#### 5. Detached Receiver Server + Live TUI Attach
+```bash
+# Start detached QUIC+TLS receiver server
+docker run -d --name ehcopy-srv \
+  --network host \
+  --user "$(id -u):$(id -g)" \
+  -e TZ="Asia/Jerusalem" \
+  -v /data/trg:/trg \
+  -v /data/state:/state \
+  ehcopy:latest serve --listen 0.0.0.0:9000 --root /trg --max-ram 512M --max-cpu 50% --state /state
+
+# Check the generated one-time pairing token
+docker logs ehcopy-srv
+
+# Attach live TUI to the running container (press 'q' to detach without stopping the server)
+docker exec -it -e TERM="${TERM:-xterm-256color}" ehcopy-srv /ehcopy attach --state /state
+
+# Or stream live JSON telemetry from the running container
+docker exec ehcopy-srv /ehcopy attach --state /state --json
+```
+
+#### 6. Send Files from a Dockerized Client to the Server
+```bash
+docker run --rm -it \
+  --network host \
+  --user "$(id -u):$(id -g)" \
+  -e TERM="${TERM:-xterm-256color}" \
+  -v /data/src:/src:ro \
+  -v /data/state:/state \
+  ehcopy:latest copy /src ehcopy://10.0.0.5:9000/backup --token EHC-A1B2-C3D4-E5F6 --state /state
+```

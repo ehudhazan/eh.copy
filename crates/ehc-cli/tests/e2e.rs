@@ -108,3 +108,26 @@ fn test_cli_batch_run_with_quotes_and_spaces() {
     assert_eq!(std::fs::read(d1.join("a.txt")).unwrap(), b"hello spaced");
     assert_eq!(std::fs::read(&d2).unwrap(), b"hello plain");
 }
+
+#[test]
+fn test_cli_help_outputs_for_all_subcommands() {
+    for args in [
+        vec!["--help"],
+        vec!["copy", "--help"],
+        vec!["serve", "--help"],
+        vec!["run", "--help"],
+        vec!["attach", "--help"],
+    ] {
+        let out = Command::new(ehcopy_bin())
+            .args(&args)
+            .output()
+            .expect("failed to run --help");
+        assert!(out.status.success(), "help failed for {:?}", args);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("EXAMPLES:"),
+            "missing EXAMPLES in {:?}",
+            args
+        );
+    }
+}

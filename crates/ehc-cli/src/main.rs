@@ -23,7 +23,30 @@ use tokio::sync::{mpsc, watch};
 #[command(
     name = "ehcopy",
     version,
-    about = "eh.Copy — blazing-fast, portable file copy tool with Standalone & Client-Server modes"
+    about = "eh.Copy — blazing-fast, portable file copy tool with Standalone & Client-Server modes",
+    long_about = "eh.Copy (ehcopy) is a zero-install, portable file copy engine in Rust supporting \
+Standalone and QUIC+TLS Client-Server modes, Windows-safe batch SRC TRG list files, \
+3-tier smart compression, unified Speed/RAM/CPU resource governors, time-window schedules, \
+re-ingestible issue manifests, and a live attachable TUI.",
+    after_help = "\
+EXAMPLES:
+  # Standalone local copy with BLAKE3 verification and metadata preservation
+  ehcopy copy /data/src /mnt/backup/dst --sync --verify --preserve-meta
+
+  # Start a zero-install QUIC+TLS receiver server (prints one-time pairing token)
+  ehcopy serve --listen 0.0.0.0:9000 --root /mnt/backup --max-ram 512M --max-cpu 50%
+
+  # Copy from source to remote server using the pairing token
+  ehcopy copy /data/src ehcopy://10.0.0.5:9000/project-a --token EHC-A1B2-C3D4-E5F6
+
+  # Execute a batch file containing multiple SRC TRG pairs (supports Windows quotes)
+  ehcopy run --batch jobs.txt --sync --verify --config ehcopy.toml
+
+  # Re-run only failed/locked/renamed items from a generated issue manifest
+  ehcopy run --manifest ./.ehcopy-state/ehcopy-issues-20261211-1415.txt
+
+  # Attach live TUI to a running background or Docker session
+  ehcopy attach --state /state"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,90 +56,169 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Copy a source file/directory to a local path or `ehcopy://host:port/subpath` server.
+    #[command(after_help = "\
+EXAMPLES:
+  # Local copy with sync (skip unchanged) and BLAKE3 verification
+  ehcopy copy /data/src /mnt/backup/dst --sync --verify --preserve-meta
+
+  # Local copy with speed, RAM, and CPU caps
+  ehcopy copy /data/src /mnt/backup/dst --max-speed 100MB/s --max-ram 256MB --max-cpu 50%
+
+  # Remote copy to an ehcopy server
+  ehcopy copy /data/src ehcopy://10.0.0.5:9000/backup/app --token EHC-1234-5678-9ABC
+
+  # Headless automation with NDJSON telemetry
+  ehcopy copy /data/src /mnt/backup/dst --json --state /var/tmp/ehcopy-state")]
     Copy {
+        /// Source file or directory path.
+        #[arg(value_name = "SRC")]
         src: String,
+        /// Destination local path, UNC path, or remote `ehcopy://<HOST>:<PORT>/<SUBPATH>` URL.
+        #[arg(value_name = "DST")]
         dst: String,
+        /// Skip files that already match size and mtime (plus BLAKE3 hash when --verify is set).
         #[arg(long)]
         sync: bool,
+        /// Verify every copied file/chunk end-to-end with BLAKE3 checksums.
         #[arg(long)]
         verify: bool,
+        /// Preserve file modification times (mtime) and permissions where supported.
         #[arg(long)]
         preserve_meta: bool,
+        /// Follow symlinks instead of recording them as SKIPPED in the issue manifest.
         #[arg(long)]
         dereference_links: bool,
-        #[arg(long)]
+        /// Pairing token required when copying to an `ehcopy://` remote server.
+        #[arg(long, value_name = "PSK")]
         token: Option<String>,
-        #[arg(long)]
+        /// Maximum throughput cap (e.g. `50MB/s`, `200MB/s`, or `unlimited`).
+        #[arg(long, value_name = "RATE")]
         max_speed: Option<String>,
-        #[arg(long)]
+        /// Hard RAM cap for the Buffer Slab Pool (e.g. `256MB`, `512M`, `1GB`).
+        #[arg(long, value_name = "SIZE")]
         max_ram: Option<String>,
-        #[arg(long)]
+        /// Hard CPU utilization cap percentage (e.g. `50%` or `80`).
+        #[arg(long, value_name = "PERCENT")]
         max_cpu: Option<String>,
-        #[arg(long, default_value = "./.ehcopy-state")]
+        /// State directory for redb spill index, IPC socket (`ehcopy.sock`), and issue manifests.
+        #[arg(long, value_name = "DIR", default_value = "./.ehcopy-state")]
         state: PathBuf,
-        #[arg(long)]
+        /// Optional TOML configuration file defining default limits and time-window schedules.
+        #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
+        /// Emit headless newline-delimited JSON (NDJSON) telemetry instead of launching the TUI.
         #[arg(long)]
         json: bool,
+        /// Disable the interactive TUI even when attached to a TTY.
         #[arg(long)]
         no_tui: bool,
     },
     /// Run a zero-install QUIC + TLS 1.3 receiver server.
+    #[command(after_help = "\
+EXAMPLES:
+  # Start server with auto-generated one-time pairing token
+  ehcopy serve --listen 0.0.0.0:9000 --root /mnt/backup
+
+  # Start server with explicit token, hard local safety ceilings, and custom state dir
+  ehcopy serve --listen 0.0.0.0:9000 --root /mnt/backup \\
+    --token MY-SECRET-TOKEN --max-ram 512M --max-cpu 50% --state /state")]
     Serve {
-        #[arg(long, default_value = "0.0.0.0:9000")]
+        /// UDP address and port to bind the QUIC listener on.
+        #[arg(long, value_name = "ADDR:PORT", default_value = "0.0.0.0:9000")]
         listen: SocketAddr,
-        #[arg(long)]
+        /// Root target directory under which all client transfers are stored.
+        #[arg(long, value_name = "DIR")]
         root: PathBuf,
-        #[arg(long)]
+        /// Pre-shared pairing token (if omitted, a random one-time token is generated and printed).
+        #[arg(long, value_name = "PSK")]
         token: Option<String>,
-        #[arg(long)]
+        /// Hard local throughput cap (e.g. `200MB/s` or `unlimited`).
+        #[arg(long, value_name = "RATE")]
         max_speed: Option<String>,
-        #[arg(long)]
+        /// Hard local RAM ceiling remote peers cannot exceed (e.g. `512M`, `1GB`).
+        #[arg(long, value_name = "SIZE")]
         max_ram: Option<String>,
-        #[arg(long)]
+        /// Hard local CPU ceiling remote peers cannot exceed (e.g. `50%`).
+        #[arg(long, value_name = "PERCENT")]
         max_cpu: Option<String>,
-        #[arg(long, default_value = "./.ehcopy-state")]
+        /// State directory for the local IPC socket (`ehcopy.sock`) used by `ehcopy attach`.
+        #[arg(long, value_name = "DIR", default_value = "./.ehcopy-state")]
         state: PathBuf,
-        #[arg(long)]
+        /// Optional TOML configuration file defining default limits and time-window schedules.
+        #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
+        /// Emit server startup metadata as JSON.
         #[arg(long)]
         json: bool,
     },
     /// Execute a multi-pair `--batch` SRC TRG list file or re-ingest an issue `--manifest`.
+    #[command(after_help = "\
+EXAMPLES:
+  # Run a batch file with local and/or remote SRC TRG pairs
+  ehcopy run --batch jobs.txt --sync --verify --config ehcopy.toml
+
+  # Run a batch file containing `ehcopy://` targets
+  ehcopy run --batch jobs.txt --token EHC-1234-5678-9ABC --state /state
+
+  # Retry or apply edited destination paths from a generated issue manifest
+  ehcopy run --manifest ./.ehcopy-state/ehcopy-issues-20261211-1415.txt --sync")]
     Run {
-        #[arg(long, conflicts_with = "manifest")]
+        /// Plain-text file containing `SRC TRG` pairs (Windows-safe quotes, `#` comments).
+        #[arg(long, value_name = "FILE", conflicts_with = "manifest")]
         batch: Option<PathBuf>,
-        #[arg(long, conflicts_with = "batch")]
+        /// Re-ingestible TSV issue manifest generated by a previous ehcopy session.
+        #[arg(long, value_name = "FILE", conflicts_with = "batch")]
         manifest: Option<PathBuf>,
-        #[arg(long)]
+        /// Pairing token used for any `ehcopy://` remote destinations in the batch/manifest.
+        #[arg(long, value_name = "PSK")]
         token: Option<String>,
+        /// Skip files that already match size and mtime (plus BLAKE3 hash when --verify is set).
         #[arg(long)]
         sync: bool,
+        /// Verify every copied file/chunk end-to-end with BLAKE3 checksums.
         #[arg(long)]
         verify: bool,
+        /// Preserve file modification times (mtime) and permissions where supported.
         #[arg(long)]
         preserve_meta: bool,
+        /// Follow symlinks instead of recording them as SKIPPED in the issue manifest.
         #[arg(long)]
         dereference_links: bool,
-        #[arg(long)]
+        /// Maximum throughput cap (e.g. `50MB/s`, `200MB/s`, or `unlimited`).
+        #[arg(long, value_name = "RATE")]
         max_speed: Option<String>,
-        #[arg(long)]
+        /// Hard RAM cap for the Buffer Slab Pool (e.g. `256MB`, `512M`, `1GB`).
+        #[arg(long, value_name = "SIZE")]
         max_ram: Option<String>,
-        #[arg(long)]
+        /// Hard CPU utilization cap percentage (e.g. `50%` or `80`).
+        #[arg(long, value_name = "PERCENT")]
         max_cpu: Option<String>,
-        #[arg(long, default_value = "./.ehcopy-state")]
+        /// State directory for redb spill index, IPC socket, and generated issue manifests.
+        #[arg(long, value_name = "DIR", default_value = "./.ehcopy-state")]
         state: PathBuf,
-        #[arg(long)]
+        /// Optional TOML configuration file defining default limits and time-window schedules.
+        #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
+        /// Emit headless newline-delimited JSON (NDJSON) telemetry instead of launching the TUI.
         #[arg(long)]
         json: bool,
+        /// Disable the interactive TUI even when attached to a TTY.
         #[arg(long)]
         no_tui: bool,
     },
     /// Attach live TUI (or `--json` stream) to a running local/container ehcopy session.
+    #[command(after_help = "\
+EXAMPLES:
+  # Attach live interactive TUI to a running session
+  ehcopy attach --state /state
+
+  # Stream live NDJSON telemetry from a running background server or copy job
+  ehcopy attach --state /state --json")]
     Attach {
-        #[arg(long, default_value = "./.ehcopy-state")]
+        /// State directory containing the active IPC socket (`ehcopy.sock` on Linux, Named Pipe on Windows).
+        #[arg(long, value_name = "DIR", default_value = "./.ehcopy-state")]
         state: PathBuf,
+        /// Stream newline-delimited JSON (NDJSON) telemetry to stdout instead of opening the TUI.
         #[arg(long)]
         json: bool,
     },
