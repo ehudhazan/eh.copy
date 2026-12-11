@@ -1,0 +1,25 @@
+[package]
+name = "ehc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ehcopy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ehc-core.workspace = true
+ehc-governor.workspace = true
+ehc-ipc.workspace = true
+ehc-net.workspace = true
+ehc-storage.workspace = true
+ehc-tui.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,5 @@
+/target
+/.git
+/.ehcopy-state
+/state
+ehcopy-issues-*.txt

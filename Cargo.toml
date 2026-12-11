@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ehc-core",
+    "crates/ehc-governor",
+    "crates/ehc-codec",
+    "crates/ehc-storage",
+    "crates/ehc-net",
+    "crates/ehc-ipc",
+    "crates/ehc-tui",
+    "crates/ehc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ehc-core = { path = "crates/ehc-core" }
+ehc-governor = { path = "crates/ehc-governor" }
+ehc-codec = { path = "crates/ehc-codec" }
+ehc-storage = { path = "crates/ehc-storage" }
+ehc-net = { path = "crates/ehc-net" }
+ehc-ipc = { path = "crates/ehc-ipc" }
+ehc-tui = { path = "crates/ehc-tui" }
+
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros", "io-util", "fs"] }
+rayon = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = ">=0.23.46", default-features = false, features = ["ring", "std"] }
+rcgen = "0.13"
+lz4_flex = { version = ">=0.12.1", default-features = true }
+zstd = "0.13"
+blake3 = "1"
+redb = "2"
+ratatui = { version = ">=0.30.2", default-features = false, features = ["crossterm"] }
+crossterm = "0.29"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+serde_json = "1"
+postcard = { version = "1", features = ["alloc"] }
+chrono = { version = "0.4", features = ["serde", "clock"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tempfile = "3"
+libc = "0.2"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

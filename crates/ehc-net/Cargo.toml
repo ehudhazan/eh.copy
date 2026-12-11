@@ -1,0 +1,23 @@
+[package]
+name = "ehc-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+ehc-codec.workspace = true
+ehc-core.workspace = true
+ehc-governor.workspace = true
+ehc-storage.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zstd.workspace = true

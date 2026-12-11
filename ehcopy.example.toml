@@ -1,0 +1,23 @@
+# Example eh.Copy portable resource & schedule configuration
+
+[defaults]
+max_speed = "50MB/s"
+max_ram = "256MB"
+max_cpu_percent = 50
+schedule_clock = "strictest" # "source" | "target" | "strictest"
+
+[[schedule]]
+name = "afternoon-burst"
+start = "14:00"
+end = "16:00"
+max_speed = "200MB/s"
+max_ram = "512MB"
+max_cpu_percent = 80
+
+[[schedule]]
+name = "overnight-full"
+start = "20:00"
+end = "08:00"
+max_speed = "unlimited"
+max_ram = "1GB"
+max_cpu_percent = 95
