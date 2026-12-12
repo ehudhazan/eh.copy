@@ -1,0 +1,21 @@
+[package]
+name = "ehc-s3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ehc-core = { workspace = true }
+ehc-governor = { workspace = true }
+ehc-storage = { workspace = true }
+blake3 = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

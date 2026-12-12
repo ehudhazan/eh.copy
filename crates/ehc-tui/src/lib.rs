@@ -264,6 +264,10 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
             .fg(Color::Black)
             .bg(Color::Blue)
             .add_modifier(Modifier::BOLD),
+        NodeRole::S3 => Style::default()
+            .fg(Color::Black)
+            .bg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
     };
     let mut header_spans = vec![
         Span::styled(

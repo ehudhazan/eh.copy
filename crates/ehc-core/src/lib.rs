@@ -16,6 +16,8 @@ pub enum CoreError {
     InvalidTime(String),
     #[error("invalid remote target URL: {0}")]
     InvalidRemoteUrl(String),
+    #[error("invalid S3 target URL (expected s3://<bucket>[/<prefix>]): {0}")]
+    InvalidS3Url(String),
     #[error("invalid codec id: {0}")]
     InvalidCodec(u8),
     #[error("config parse error: {0}")]

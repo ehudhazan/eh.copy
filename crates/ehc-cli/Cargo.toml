@@ -15,6 +15,7 @@ ehc-core.workspace = true
 ehc-governor.workspace = true
 ehc-ipc.workspace = true
 ehc-net.workspace = true
+ehc-s3.workspace = true
 ehc-storage.workspace = true
 ehc-tui.workspace = true
 serde_json.workspace = true

@@ -7,7 +7,7 @@ A blazing-fast, portable, zero-install file copy tool written in **Rust** for **
 - **Zero-Install Portability:** Single static binary with zero runtime dependencies (no OpenSSL, no `glibc`, no `ncurses`, no SQLite C libs).
 - **Streaming Start-Immediately Engine:** Copying starts within milliseconds without waiting for a full upfront directory scan; a bounded streaming queue automatically throttles folder-listing I/O when copy workers are busy.
 - **Stop-All & Resume-Later (`--resume`):** Persistent ACID checkpoint journal (`<state_dir>/checkpoint.redb`) records completed files so you can stop cleanly at any time (`Ctrl-C` or TUI `[s]`) and resume later without re-copying finished files.
-- **Standalone & Client-Server Modes:** Local topology-aware copying (`copy_file_range` / `fallocate` fast paths, same-disk sequential burst mode) and QUIC + TLS 1.3 Client-Server mode with one-time token pairing and credit-based backpressure.
+- **Standalone, Client-Server & S3 Destinations:** Local topology-aware copying (`copy_file_range` / `fallocate` fast paths, same-disk sequential burst mode), QUIC + TLS 1.3 Client-Server mode with one-time token pairing, and pure-Rust **S3 & S3-compatible** uploads (`s3://bucket/prefix` for AWS S3, MinIO, Cloudflare R2, Ceph, etc. with automatic multipart uploads and zero C/OpenSSL deps).
 - **Dynamic Parallel Lanes:** Both QUIC Client-Server (multiplexed bidirectional streams) and Standalone local copies dynamically scale parallel in-flight lanes (`2`–`32`) from your live RAM & CPU limits — raising limits in `[l]` immediately unlocks more concurrent transfers.
 - **3-Tier Smart Compression:** Extension fast-path, magic-byte sniffing, and adaptive first-chunk trial. Originally compressed files (`.zip`, `.zst`, `.gz`, `.jpg`, `.mp4`, etc.) are sent `RAW` untouched; compressible small files pack into Zstd micro-batches and large files stream with LZ4/Zstd chunks.
 - **Unified Resource Governors & Schedules:** Deterministic RAM Buffer Slab Pool, async Token-Bucket bandwidth cap, bounded `rayon` CPU governor, automatic Linux cgroup v2 ceilings, and dual-clock daily/overnight time-window schedules (`ehcopy.toml`).
@@ -92,13 +92,22 @@ Usage: ehcopy copy [OPTIONS] <SRC> <DST>
 | Argument / Option | Default | Description |
 |---|---|---|
 | `<SRC>` | *(required)* | Source file or directory path |
-| `<DST>` | *(required)* | Local path, UNC path, or `ehcopy://<HOST>:<PORT>/<SUBPATH>` |
+| `<DST>` | *(required)* | Local path, UNC path, `ehcopy://<HOST>:<PORT>/<SUBPATH>`, or `s3://<BUCKET>[/<PREFIX>]` |
 | `--sync` | `false` | Skip files matching size + mtime (and BLAKE3 hash when `--verify` is set) |
 | `--verify` | `false` | Verify every copied file/chunk end-to-end with BLAKE3 checksums |
 | `--preserve-meta` | `false` | Preserve file modification times (mtime) and permissions |
 | `--dereference-links` | `false` | Follow symlinks instead of recording them as `SKIPPED` |
 | `--resume` | `false` | Resume a previously stopped session from `<state_dir>/checkpoint.redb` |
 | `--token <PSK>` | — | Pairing token required for `ehcopy://` remote targets |
+| `--s3-region <REGION>` | `AWS_REGION` / `us-east-1` | AWS region for `s3://` destinations |
+| `--s3-endpoint <URL>` | `AWS_ENDPOINT_URL` | Custom S3-compatible endpoint URL (MinIO, R2, Ceph, etc.) |
+| `--s3-profile <NAME>` | `AWS_PROFILE` / `default` | AWS profile from `~/.aws/credentials` & `~/.aws/config` |
+| `--s3-path-style` | auto (`true` with custom endpoint) | Force path-style S3 URLs (`endpoint/bucket/key`) |
+| `--s3-storage-class <CLASS>` | — | S3 storage class header (e.g. `STANDARD_IA`, `GLACIER`) |
+| `--s3-part-size <SIZE>` | `8MB` | Multipart upload part size (min `5MB`) |
+| `--s3-amz-apikey <KEY>` | `AMZ_APIKEY` | Header-based `amz-apikey` auth (skips AWS SigV4) |
+| `--s3-amz-app-key <KEY>` | `AMZ_APP_KEY` | Header-based `amz-app-key` auth (pair with `--s3-amz-app-key-secret`) |
+| `--s3-amz-app-key-secret <SECRET>` | `AMZ_APP_KEY_SECRET` | Header-based `amz-app-key-secret` auth |
 | `--max-speed <RATE>` | config / unlimited | Throughput cap (e.g., `50MB/s`, `200MB/s`, `unlimited`) |
 | `--max-ram <SIZE>` | config / `256MB` | Hard RAM cap for the Buffer Slab Pool (e.g., `256MB`, `512M`, `1GB`) |
 | `--max-cpu <PERCENT>` | config / `80` | Hard CPU utilization cap percentage (e.g., `50%`, `80`) |
@@ -117,6 +126,16 @@ ehcopy copy /data/src /mnt/backup/dst --max-speed 100MB/s --max-ram 256MB --max-
 
 # Client-to-server copy over QUIC + TLS 1.3
 ehcopy copy /data/src ehcopy://10.0.0.5:9000/backup/app --token EHC-A1B2-C3D4-E5F6
+
+# Upload to AWS S3 (uses AWS_* env vars, ~/.aws/credentials, or [s3] in ehcopy.toml)
+ehcopy copy /data/src s3://my-bucket/backup/app --sync --verify --preserve-meta
+
+# Upload to an S3-compatible store (MinIO, Cloudflare R2, Ceph, etc.)
+ehcopy copy /data/src s3://my-bucket/backup/app --s3-endpoint http://127.0.0.1:9000 --s3-region us-east-1
+
+# Upload using `amz-apikey` or `amz-app-key` + `amz-app-key-secret` header auth
+ehcopy copy /data/src s3://my-bucket/backup/app --s3-endpoint https://s3-gw.example.com --s3-amz-apikey "$AMZ_APIKEY"
+ehcopy copy /data/src s3://my-bucket/backup/app --s3-endpoint https://s3-gw.example.com --s3-amz-app-key "$AMZ_APP_KEY" --s3-amz-app-key-secret "$AMZ_APP_KEY_SECRET"
 
 # Stop cleanly anytime (Ctrl-C or TUI [s]) and resume later from the checkpoint
 ehcopy copy /data/src /mnt/backup/dst --resume --state /var/tmp/ehcopy-state
@@ -172,6 +191,7 @@ Usage: ehcopy run [OPTIONS] <--batch <FILE> | --manifest <FILE>>
 | `--batch <FILE>` | — | Plain-text `SRC TRG` pair list file (conflicts with `--manifest`) |
 | `--manifest <FILE>` | — | Re-ingestible TSV issue manifest (conflicts with `--batch`) |
 | `--token <PSK>` | — | Pairing token for any `ehcopy://` remote targets in the file |
+| `--s3-*` | — | Same S3 options as `ehcopy copy` (`--s3-region`, `--s3-endpoint`, `--s3-profile`, `--s3-path-style`, `--s3-storage-class`, `--s3-part-size`, `--s3-amz-apikey`, `--s3-amz-app-key`, `--s3-amz-app-key-secret`) |
 | `--sync` | `false` | Skip unchanged files |
 | `--verify` | `false` | End-to-end BLAKE3 verification |
 | `--preserve-meta` | `false` | Preserve mtime and permissions |
@@ -264,7 +284,33 @@ C:\simple\file1.bin D:\backup\file1.bin
 "\\fileserver\share\my docs" "E:\archive\my docs"
 /data/logs/app.log /mnt/backup/logs/app.log
 "/data/with spaces/dir" ehcopy://10.0.0.5:9000/backup/dir
+"/data/with spaces/dir" s3://my-bucket/backup/dir
 ```
+
+---
+
+## S3 & S3-Compatible Destinations (`s3://`)
+
+`ehcopy` includes a lightweight, pure-Rust S3 upload engine (`reqwest` + `rustls`/`ring` + SigV4, zero OpenSSL/C dependencies) supporting **AWS S3**, **MinIO**, **Cloudflare R2**, **DigitalOcean Spaces**, **Ceph**, **Backblaze B2**, and custom S3 gateways.
+
+### Authentication Modes (in Precedence Order)
+
+1. **`amz-apikey` header auth** *(skips AWS SigV4)*:
+   - CLI: `--s3-amz-apikey <KEY>` or env: `AMZ_APIKEY`
+   - Sends `amz-apikey: <KEY>` on every S3 HTTP request.
+2. **`amz-app-key` + `amz-app-key-secret` header auth** *(skips AWS SigV4)*:
+   - CLI: `--s3-amz-app-key <KEY> --s3-amz-app-key-secret <SECRET>` or env: `AMZ_APP_KEY` + `AMZ_APP_KEY_SECRET`
+   - Sends `amz-app-key` and `amz-app-key-secret` headers on every S3 HTTP request.
+3. **Standard AWS SigV4**:
+   - Environment variables: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_REGION` / `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL_S3` / `AWS_ENDPOINT_URL`, `AWS_PROFILE`
+   - `[s3]` section in `ehcopy.toml` (see [ehcopy.example.toml](ehcopy.example.toml))
+   - Shared AWS files: `~/.aws/credentials` and `~/.aws/config` (profile selectable via `--s3-profile` or `AWS_PROFILE`)
+
+### Behavior Notes
+
+- **Multipart Uploads:** Files larger than `--s3-part-size` (default `8MB`, min `5MB`) automatically use S3 Multipart Upload with RAM slab-pool caps, speed throttling, and automatic abort on error or clean stop (`Ctrl+C` / `[s]`).
+- **Path-Style URLs:** Automatically enabled when `--s3-endpoint` (or `AWS_ENDPOINT_URL`) is set; virtual-hosted style is used for standard AWS S3 unless `--s3-path-style` is passed.
+- **`--sync`, `--verify`, `--preserve-meta`, `--resume`:** `--sync` issues `HEAD` requests to skip unchanged objects; `--verify` stores and checks `x-amz-meta-ehcopy-blake3` (in addition to SigV4 SHA-256 payload hashes); `--preserve-meta` stores `x-amz-meta-mtime` and `x-amz-meta-mode`; `--resume` skips completed uploads from `<state_dir>/checkpoint.redb`.
 
 ---
 
@@ -420,4 +466,23 @@ docker run --rm -it \
   -v /data/src:/src:ro \
   -v /data/state:/state \
   ehudhazan/ehcopy:latest copy /src ehcopy://10.0.0.5:9000/backup --token EHC-A1B2-C3D4-E5F6 --state /state
+```
+
+#### 7. Upload to AWS S3 or an S3-Compatible Store
+```bash
+# AWS S3 with environment credentials
+docker run --rm -it \
+  --user "$(id -u):$(id -g)" \
+  -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_REGION=us-east-1 \
+  -v /data/src:/src:ro \
+  -v /data/state:/state \
+  ehudhazan/ehcopy:latest copy /src s3://my-bucket/backup --sync --verify --preserve-meta --state /state
+
+# S3 gateway with amz-apikey or amz-app-key + amz-app-key-secret
+docker run --rm -it \
+  --user "$(id -u):$(id -g)" \
+  -e AMZ_APIKEY \
+  -v /data/src:/src:ro \
+  -v /data/state:/state \
+  ehudhazan/ehcopy:latest copy /src s3://my-bucket/backup --s3-endpoint https://s3-gw.example.com --state /state
 ```

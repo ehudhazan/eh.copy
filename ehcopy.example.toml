@@ -21,3 +21,13 @@ end = "08:00"
 max_speed = "unlimited"
 max_ram = "1GB"
 max_cpu_percent = 95
+
+# Optional S3 & S3-compatible destination defaults (AWS S3, MinIO, Cloudflare R2, Ceph, etc.)
+# Credentials can also come from AWS_* env vars or ~/.aws/credentials & ~/.aws/config.
+# [s3]
+# region = "us-east-1"
+# endpoint = "http://127.0.0.1:9000"
+# profile = "default"
+# path_style = true
+# storage_class = "STANDARD"
+# part_size = "8MB"

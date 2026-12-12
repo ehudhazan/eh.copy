@@ -59,12 +59,27 @@ pub struct ScheduleRuleConfig {
     pub max_cpu_percent: u8,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3FileConfig {
+    pub region: Option<String>,
+    pub endpoint: Option<String>,
+    pub profile: Option<String>,
+    pub access_key_id: Option<String>,
+    pub secret_access_key: Option<String>,
+    pub session_token: Option<String>,
+    pub path_style: Option<bool>,
+    pub storage_class: Option<String>,
+    pub part_size: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EhcopyConfig {
     #[serde(default)]
     pub defaults: DefaultsConfig,
     #[serde(default)]
     pub schedule: Vec<ScheduleRuleConfig>,
+    #[serde(default)]
+    pub s3: S3FileConfig,
 }
 
 /// Validated, parsed schedule rule ready for fast evaluation.
@@ -99,6 +114,7 @@ pub struct CompiledConfig {
     pub default_limits: ResourceLimits,
     pub schedule_clock: ScheduleClockBinding,
     pub rules: Vec<CompiledScheduleRule>,
+    pub s3: S3FileConfig,
 }
 
 impl Default for CompiledConfig {
@@ -107,6 +123,7 @@ impl Default for CompiledConfig {
             default_limits: ResourceLimits::default(),
             schedule_clock: ScheduleClockBinding::Strictest,
             rules: Vec::new(),
+            s3: S3FileConfig::default(),
         }
     }
 }
@@ -167,6 +184,7 @@ impl EhcopyConfig {
             default_limits,
             schedule_clock: self.defaults.schedule_clock,
             rules,
+            s3: self.s3.clone(),
         })
     }
 }

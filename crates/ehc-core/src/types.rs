@@ -32,6 +32,7 @@ impl TryFrom<u8> for CodecId {
 pub enum OperatingMode {
     Standalone,
     ClientServer,
+    S3,
     Batch,
     Manifest,
 }
@@ -41,6 +42,7 @@ impl OperatingMode {
         match self {
             Self::Standalone => "STANDALONE",
             Self::ClientServer => "CLIENT-SERVER",
+            Self::S3 => "S3",
             Self::Batch => "BATCH",
             Self::Manifest => "MANIFEST",
         }
@@ -176,6 +178,7 @@ pub enum NodeRole {
     Standalone,
     Client,
     Server,
+    S3,
 }
 
 impl NodeRole {
@@ -184,6 +187,7 @@ impl NodeRole {
             NodeRole::Standalone => "LOCAL",
             NodeRole::Client => "CLIENT",
             NodeRole::Server => "SERVER",
+            NodeRole::S3 => "S3",
         }
     }
 }
@@ -375,6 +379,85 @@ impl RemoteTarget {
     }
 }
 
+/// Parsed `s3://<BUCKET>[/<PREFIX>]` destination target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct S3Target {
+    pub bucket: String,
+    /// Normalized prefix without leading slash (may be empty for bucket root).
+    pub prefix: String,
+    /// True if the original URL ended with `/` or pointed to bucket root (directory-style prefix).
+    pub trailing_slash: bool,
+}
+
+impl S3Target {
+    pub const SCHEME: &'static str = "s3://";
+
+    pub fn is_s3(s: &str) -> bool {
+        s.starts_with(Self::SCHEME)
+    }
+
+    pub fn parse(s: &str) -> Result<Self, CoreError> {
+        let rest = s
+            .strip_prefix(Self::SCHEME)
+            .ok_or_else(|| CoreError::InvalidS3Url(s.to_string()))?;
+
+        if rest.is_empty() {
+            return Err(CoreError::InvalidS3Url(s.to_string()));
+        }
+
+        let (bucket, raw_prefix) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+            None => (rest, ""),
+        };
+
+        if bucket.is_empty() || bucket.chars().any(|c| c.is_whitespace()) {
+            return Err(CoreError::InvalidS3Url(s.to_string()));
+        }
+
+        let trailing_slash = raw_prefix.is_empty() || raw_prefix.ends_with('/');
+        let prefix = raw_prefix.trim_matches('/').to_string();
+
+        Ok(Self {
+            bucket: bucket.to_string(),
+            prefix,
+            trailing_slash,
+        })
+    }
+
+    /// Build an S3 object key for a relative path inside a directory copy.
+    pub fn object_key_for_dir_entry(&self, rel_path: &str) -> String {
+        let norm_rel = rel_path.replace('\\', "/");
+        let norm_rel = norm_rel.trim_start_matches('/');
+        if self.prefix.is_empty() {
+            norm_rel.to_string()
+        } else if norm_rel.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}/{}", self.prefix, norm_rel)
+        }
+    }
+
+    /// Build an S3 object key for a single-file copy.
+    /// If the target ended with `/` or had no prefix (bucket root), appends `file_name`;
+    /// otherwise treats `self.prefix` as the exact destination object key.
+    pub fn object_key_for_single_file(&self, file_name: &str) -> String {
+        let norm_name = file_name.replace('\\', "/");
+        let norm_name = norm_name.trim_start_matches('/');
+        if self.prefix.is_empty() {
+            norm_name.to_string()
+        } else if self.trailing_slash {
+            format!("{}/{}", self.prefix, norm_name)
+        } else {
+            self.prefix.clone()
+        }
+    }
+
+    /// Format a full `s3://<bucket>/<key>` URI for telemetry, checkpoints, and manifests.
+    pub fn uri_for_key(&self, key: &str) -> String {
+        format!("s3://{}/{}", self.bucket, key.trim_start_matches('/'))
+    }
+}
+
 /// Parse byte size strings like `"256MB"`, `"512M"`, `"1GB"`, `"64KB"`, `"1048576"`.
 pub fn parse_byte_size(input: &str) -> Result<u64, CoreError> {
     let s = input.trim();
@@ -477,6 +560,41 @@ mod tests {
         assert_eq!(v6.host, "::1");
         assert_eq!(v6.port, 9000);
         assert_eq!(v6.subpath, "sub");
+    }
+
+    #[test]
+    fn test_parse_s3_target() {
+        let root = S3Target::parse("s3://my-bucket").unwrap();
+        assert_eq!(root.bucket, "my-bucket");
+        assert_eq!(root.prefix, "");
+        assert!(root.trailing_slash);
+        assert_eq!(root.object_key_for_single_file("a.txt"), "a.txt");
+        assert_eq!(root.object_key_for_dir_entry("sub\\a.txt"), "sub/a.txt");
+
+        let dir = S3Target::parse("s3://my-bucket/backups/app/").unwrap();
+        assert_eq!(dir.bucket, "my-bucket");
+        assert_eq!(dir.prefix, "backups/app");
+        assert!(dir.trailing_slash);
+        assert_eq!(dir.object_key_for_single_file("a.txt"), "backups/app/a.txt");
+        assert_eq!(
+            dir.object_key_for_dir_entry("sub/a.txt"),
+            "backups/app/sub/a.txt"
+        );
+
+        let exact = S3Target::parse("s3://my-bucket/backups/exact.bin").unwrap();
+        assert!(!exact.trailing_slash);
+        assert_eq!(
+            exact.object_key_for_single_file("ignored.bin"),
+            "backups/exact.bin"
+        );
+        assert_eq!(
+            exact.uri_for_key("backups/exact.bin"),
+            "s3://my-bucket/backups/exact.bin"
+        );
+
+        assert!(S3Target::parse("s3://").is_err());
+        assert!(S3Target::parse("s3:///key").is_err());
+        assert!(S3Target::parse("http://bucket/key").is_err());
     }
 
     #[test]

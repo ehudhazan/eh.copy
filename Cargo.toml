@@ -5,6 +5,7 @@ members = [
     "crates/ehc-governor",
     "crates/ehc-codec",
     "crates/ehc-storage",
+    "crates/ehc-s3",
     "crates/ehc-net",
     "crates/ehc-ipc",
     "crates/ehc-tui",
@@ -21,6 +22,7 @@ ehc-core = { path = "crates/ehc-core" }
 ehc-governor = { path = "crates/ehc-governor" }
 ehc-codec = { path = "crates/ehc-codec" }
 ehc-storage = { path = "crates/ehc-storage" }
+ehc-s3 = { path = "crates/ehc-s3" }
 ehc-net = { path = "crates/ehc-net" }
 ehc-ipc = { path = "crates/ehc-ipc" }
 ehc-tui = { path = "crates/ehc-tui" }
@@ -46,6 +48,9 @@ thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "http2"] }
+hmac = "0.12"
+sha2 = "0.10"
 tempfile = "3"
 libc = "0.2"
 windows-sys = { version = "0.59", features = [

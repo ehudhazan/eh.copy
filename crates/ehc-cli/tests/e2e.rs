@@ -148,3 +148,129 @@ fn test_cli_help_outputs_for_all_subcommands() {
         );
     }
 }
+
+#[test]
+fn test_cli_copy_to_s3_endpoint_with_json() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let uploaded: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let uploaded_bg = Arc::clone(&uploaded);
+
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end;
+            loop {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = pos + 4;
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf[..header_end - 4]).to_string();
+            let first = head.lines().next().unwrap_or("");
+            let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+            let cl: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())?
+                })
+                .unwrap_or(0);
+            let mut body = buf[header_end..].to_vec();
+            while body.len() < cl {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
+            }
+            body.truncate(cl);
+            uploaded_bg.lock().unwrap().push((path, body));
+            let resp = "HTTP/1.1 200 OK\r\nETag: \"mock-etag\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("sample.txt");
+    let state = tmp.path().join("state");
+    std::fs::write(&src, b"hello from ehcopy cli to s3").unwrap();
+
+    let out = Command::new(ehcopy_bin())
+        .env("AWS_ACCESS_KEY_ID", "TESTKEY")
+        .env("AWS_SECRET_ACCESS_KEY", "TESTSECRET")
+        .args([
+            "copy",
+            src.to_str().unwrap(),
+            "s3://demo-bucket/prefix/sample.txt",
+            "--s3-endpoint",
+            &format!("http://{}", addr),
+            "--s3-region",
+            "us-east-1",
+            "--verify",
+            "--preserve-meta",
+            "--state",
+            state.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("failed to execute ehcopy copy to s3");
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let last: serde_json::Value =
+        serde_json::from_str(stdout.lines().last().expect("expected JSON")).unwrap();
+    assert_eq!(last["finished"], true);
+    assert_eq!(last["role"], "S3");
+    assert_eq!(last["mode"], "S3");
+    assert_eq!(last["completed_files"], 1);
+
+    {
+        let objs = uploaded.lock().unwrap();
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0].0, "/demo-bucket/prefix/sample.txt");
+        assert_eq!(objs[0].1, b"hello from ehcopy cli to s3");
+    }
+
+    // Also test `--s3-amz-apikey` with no AWS_* env vars
+    let out_api = Command::new(ehcopy_bin())
+        .env_remove("AWS_ACCESS_KEY_ID")
+        .env_remove("AWS_SECRET_ACCESS_KEY")
+        .args([
+            "copy",
+            src.to_str().unwrap(),
+            "s3://demo-bucket/prefix/apikey.txt",
+            "--s3-endpoint",
+            &format!("http://{}", addr),
+            "--s3-amz-apikey",
+            "cli-api-key-42",
+            "--state",
+            tmp.path().join("state2").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("failed to execute ehcopy copy with --s3-amz-apikey");
+    assert!(
+        out_api.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_api.stderr)
+    );
+    let objs = uploaded.lock().unwrap();
+    assert_eq!(objs.len(), 2);
+    assert_eq!(objs[1].0, "/demo-bucket/prefix/apikey.txt");
+}

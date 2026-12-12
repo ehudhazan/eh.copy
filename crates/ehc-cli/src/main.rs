@@ -5,11 +5,12 @@ use ehc_core::config::{CompiledConfig, EhcopyConfig};
 use ehc_core::manifest::parse_manifest_file;
 use ehc_core::types::{
     parse_byte_size, parse_cpu_percent, parse_speed_bps, ClockInfo, ControlMessage, CopyOptions,
-    NodeRole, OperatingMode, RemoteTarget, ResourceLimits, TelemetrySnapshot,
+    NodeRole, OperatingMode, RemoteTarget, ResourceLimits, S3Target, TelemetrySnapshot,
 };
 use ehc_governor::{ResourceGovernor, ScheduleEvaluator};
 use ehc_ipc::{IpcClient, IpcServer};
 use ehc_net::{generate_random_token, EhcopyClient, EhcopyServer};
+use ehc_s3::{S3CliOverrides, S3Client, S3ClientConfig, S3UploadEngine};
 use ehc_storage::{CheckpointJournal, StandaloneEngine};
 use ehc_tui::run_tui_loop;
 use std::io::{IsTerminal, Write};
@@ -54,9 +55,56 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(clap::Args, Debug, Clone, Default)]
+struct S3Args {
+    /// AWS region for `s3://` destinations (overrides `AWS_REGION` and `[s3]` config; default: `us-east-1`).
+    #[arg(long, value_name = "REGION")]
+    s3_region: Option<String>,
+    /// Custom S3-compatible endpoint URL (e.g. `http://localhost:9000` for MinIO, or Cloudflare R2 URL).
+    #[arg(long, value_name = "URL")]
+    s3_endpoint: Option<String>,
+    /// AWS profile name from `~/.aws/credentials` and `~/.aws/config` (overrides `AWS_PROFILE`).
+    #[arg(long, value_name = "PROFILE")]
+    s3_profile: Option<String>,
+    /// Force path-style S3 URLs (`endpoint/bucket/key`); enabled automatically when `--s3-endpoint` is set.
+    #[arg(long)]
+    s3_path_style: bool,
+    /// S3 storage class header (e.g. `STANDARD`, `STANDARD_IA`, `GLACIER`, `INTELLIGENT_TIERING`).
+    #[arg(long, value_name = "CLASS")]
+    s3_storage_class: Option<String>,
+    /// Multipart upload part size for large files (min `5MB`, default `8MB`).
+    #[arg(long, value_name = "SIZE")]
+    s3_part_size: Option<String>,
+    /// Header-based API key (`amz-apikey`) for S3 gateways (also reads `AMZ_APIKEY`; skips SigV4).
+    #[arg(long, value_name = "KEY")]
+    s3_amz_apikey: Option<String>,
+    /// Header-based App Key (`amz-app-key`) for S3 gateways (also reads `AMZ_APP_KEY`; pair with `--s3-amz-app-key-secret`).
+    #[arg(long, value_name = "KEY")]
+    s3_amz_app_key: Option<String>,
+    /// Header-based App Key Secret (`amz-app-key-secret`) for S3 gateways (also reads `AMZ_APP_KEY_SECRET`).
+    #[arg(long, value_name = "SECRET")]
+    s3_amz_app_key_secret: Option<String>,
+}
+
+impl S3Args {
+    fn to_overrides(&self) -> S3CliOverrides {
+        S3CliOverrides {
+            region: self.s3_region.clone(),
+            endpoint: self.s3_endpoint.clone(),
+            profile: self.s3_profile.clone(),
+            path_style: self.s3_path_style,
+            storage_class: self.s3_storage_class.clone(),
+            part_size: self.s3_part_size.clone(),
+            amz_apikey: self.s3_amz_apikey.clone(),
+            amz_app_key: self.s3_amz_app_key.clone(),
+            amz_app_key_secret: self.s3_amz_app_key_secret.clone(),
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Copy a source file/directory to a local path or `ehcopy://host:port/subpath` server.
+    /// Copy a source file/directory to a local path, `ehcopy://host:port/subpath` server, or `s3://bucket/prefix`.
     #[command(after_help = "\
 EXAMPLES:
   # Local copy with sync (skip unchanged) and BLAKE3 verification
@@ -68,13 +116,17 @@ EXAMPLES:
   # Remote copy to an ehcopy server
   ehcopy copy /data/src ehcopy://10.0.0.5:9000/backup/app --token EHC-1234-5678-9ABC
 
+  # Upload to AWS S3 or S3-compatible store (MinIO, R2, Ceph)
+  ehcopy copy /data/src s3://my-bucket/backup/app --sync --verify --preserve-meta
+  ehcopy copy /data/src s3://my-bucket/backup/app --s3-endpoint http://127.0.0.1:9000
+
   # Headless automation with NDJSON telemetry
   ehcopy copy /data/src /mnt/backup/dst --json --state /var/tmp/ehcopy-state")]
     Copy {
         /// Source file or directory path.
         #[arg(value_name = "SRC")]
         src: String,
-        /// Destination local path, UNC path, or remote `ehcopy://<HOST>:<PORT>/<SUBPATH>` URL.
+        /// Destination local path, UNC path, `ehcopy://<HOST>:<PORT>/<SUBPATH>`, or `s3://<BUCKET>[/<PREFIX>]`.
         #[arg(value_name = "DST")]
         dst: String,
         /// Skip files that already match size and mtime (plus BLAKE3 hash when --verify is set).
@@ -95,6 +147,8 @@ EXAMPLES:
         /// Pairing token required when copying to an `ehcopy://` remote server.
         #[arg(long, value_name = "PSK")]
         token: Option<String>,
+        #[command(flatten)]
+        s3: S3Args,
         /// Maximum throughput cap (e.g. `50MB/s`, `200MB/s`, or `unlimited`).
         #[arg(long, value_name = "RATE")]
         max_speed: Option<String>,
@@ -176,6 +230,8 @@ EXAMPLES:
         /// Pairing token used for any `ehcopy://` remote destinations in the batch/manifest.
         #[arg(long, value_name = "PSK")]
         token: Option<String>,
+        #[command(flatten)]
+        s3: S3Args,
         /// Skip files that already match size and mtime (plus BLAKE3 hash when --verify is set).
         #[arg(long)]
         sync: bool,
@@ -507,6 +563,7 @@ async fn main() -> Result<()> {
             dereference_links,
             resume,
             token,
+            s3,
             max_speed,
             max_ram,
             max_cpu,
@@ -625,6 +682,91 @@ async fn main() -> Result<()> {
                         );
                     }
                     let _ = std::io::stdout().flush();
+                }
+                return Ok(());
+            }
+
+            if S3Target::is_s3(&dst) {
+                let s3_cfg = S3ClientConfig::resolve(&s3.to_overrides(), &cfg.s3)?;
+                let s3_client = S3Client::new(s3_cfg)?;
+
+                let (tel_tx, tel_rx) = watch::channel(TelemetrySnapshot {
+                    mode: OperatingMode::S3,
+                    role: NodeRole::S3,
+                    copy_options: opts.clone(),
+                    max_parallel_lanes: gov.target_parallel_lanes(4) as u32,
+                    active_limits: gov.active_limits(),
+                    ..TelemetrySnapshot::default()
+                });
+                let (cmd_tx, cmd_rx) = mpsc::channel(32);
+                let _ipc = IpcServer::start(&state, tel_rx.clone(), cmd_tx.clone()).ok();
+                let _ctrl = spawn_control_loop(Arc::clone(&gov), Arc::clone(&stop_flag), cmd_rx);
+
+                let use_tui = !json && !no_tui && std::io::stdout().is_terminal();
+                let copy_start = Instant::now();
+                let json_task = if json {
+                    Some(spawn_json_printer(tel_rx.clone()))
+                } else {
+                    None
+                };
+                let tui_task = if use_tui {
+                    Some(spawn_tui_with_log_fallback(tel_rx.clone(), cmd_tx.clone()))
+                } else {
+                    None
+                };
+                let progress_task = if !json && !use_tui {
+                    Some(spawn_progress_printer(tel_rx.clone()))
+                } else {
+                    None
+                };
+
+                let engine = S3UploadEngine::new(
+                    s3_client,
+                    Arc::clone(&gov),
+                    opts,
+                    state.clone(),
+                    Some(tel_tx),
+                )
+                .with_stop_flag(stop_flag);
+                let report = engine.copy_single(Path::new(&src), &dst).await?;
+
+                if let Some(t) = tui_task {
+                    let _ = t.await;
+                }
+                if let Some(j) = json_task {
+                    let _ = j.await;
+                }
+                if let Some(p) = progress_task {
+                    let _ = p.await;
+                }
+
+                if !json {
+                    let elapsed = copy_start.elapsed().as_secs_f64().max(0.001);
+                    let avg_bps = (report.bytes_uploaded as f64 / elapsed) as u64;
+                    if report.stopped {
+                        println!(
+                            "Stopped cleanly: {} files uploaded ({} resumed), {} in {:.1}s. Re-run with --resume --state {} to continue.",
+                            report.files_uploaded,
+                            report.files_skipped_resumed,
+                            format_bytes(report.bytes_uploaded),
+                            elapsed,
+                            state.display()
+                        );
+                    } else {
+                        println!(
+                            "Done: {} files uploaded ({} skipped unchanged, {} resumed), {} in {:.1}s ({}/s), {} issues",
+                            report.files_uploaded,
+                            report.files_skipped_unchanged,
+                            report.files_skipped_resumed,
+                            format_bytes(report.bytes_uploaded),
+                            elapsed,
+                            format_bytes(avg_bps),
+                            report.issues.len()
+                        );
+                    }
+                    if let Some(mp) = report.manifest_path {
+                        println!("Issue manifest written to: {}", mp.display());
+                    }
                 }
                 return Ok(());
             }
@@ -930,6 +1072,7 @@ async fn main() -> Result<()> {
             batch,
             manifest,
             token,
+            s3,
             sync,
             verify,
             preserve_meta,
@@ -981,9 +1124,18 @@ async fn main() -> Result<()> {
                 bail!("either --batch <FILE> or --manifest <FILE> must be provided");
             };
 
-            let (remote_pairs, local_pairs): (Vec<_>, Vec<_>) = all_pairs
-                .into_iter()
-                .partition(|p| RemoteTarget::is_remote(&p.dst));
+            let mut local_pairs = Vec::new();
+            let mut remote_pairs = Vec::new();
+            let mut s3_pairs = Vec::new();
+            for p in all_pairs {
+                if RemoteTarget::is_remote(&p.dst) {
+                    remote_pairs.push(p);
+                } else if S3Target::is_s3(&p.dst) {
+                    s3_pairs.push(p);
+                } else {
+                    local_pairs.push(p);
+                }
+            }
 
             // Execute local pairs via StandaloneEngine
             if !local_pairs.is_empty() || !initial_issues.is_empty() {
@@ -1114,6 +1266,75 @@ async fn main() -> Result<()> {
                             stats.raw_bytes,
                             stats.wire_bytes
                         );
+                    }
+                }
+            }
+
+            // Execute S3 `s3://` pairs via S3UploadEngine
+            if !s3_pairs.is_empty() {
+                let s3_cfg = S3ClientConfig::resolve(&s3.to_overrides(), &cfg.s3)?;
+                let s3_client = S3Client::new(s3_cfg)?;
+
+                let (tel_tx, tel_rx) = watch::channel(TelemetrySnapshot {
+                    mode,
+                    role: NodeRole::S3,
+                    copy_options: opts.clone(),
+                    max_parallel_lanes: gov.target_parallel_lanes(4) as u32,
+                    active_limits: gov.active_limits(),
+                    ..TelemetrySnapshot::default()
+                });
+                let (cmd_tx, cmd_rx) = mpsc::channel(32);
+                let _ipc = IpcServer::start(&state, tel_rx.clone(), cmd_tx.clone()).ok();
+                let _ctrl = spawn_control_loop(Arc::clone(&gov), Arc::clone(&stop_flag), cmd_rx);
+
+                let use_tui = !json && !no_tui && std::io::stdout().is_terminal();
+                let json_task = if json {
+                    Some(spawn_json_printer(tel_rx.clone()))
+                } else {
+                    None
+                };
+                let tui_task = if use_tui {
+                    Some(spawn_tui_with_log_fallback(tel_rx.clone(), cmd_tx.clone()))
+                } else {
+                    None
+                };
+                let progress_task = if !json && !use_tui {
+                    Some(spawn_progress_printer(tel_rx.clone()))
+                } else {
+                    None
+                };
+
+                let engine = S3UploadEngine::new(
+                    s3_client,
+                    Arc::clone(&gov),
+                    opts.clone(),
+                    state.clone(),
+                    Some(tel_tx),
+                )
+                .with_stop_flag(Arc::clone(&stop_flag));
+                let report = engine.run_pairs(mode, &s3_pairs, Vec::new()).await?;
+
+                if let Some(t) = tui_task {
+                    let _ = t.await;
+                }
+                if let Some(j) = json_task {
+                    let _ = j.await;
+                }
+                if let Some(p) = progress_task {
+                    let _ = p.await;
+                }
+
+                if !json {
+                    println!(
+                        "S3 batch done: {} files uploaded ({} skipped unchanged, {} resumed), {} bytes, {} issues",
+                        report.files_uploaded,
+                        report.files_skipped_unchanged,
+                        report.files_skipped_resumed,
+                        report.bytes_uploaded,
+                        report.issues.len()
+                    );
+                    if let Some(mp) = report.manifest_path {
+                        println!("Issue manifest written to: {}", mp.display());
                     }
                 }
             }
